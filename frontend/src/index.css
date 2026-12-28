@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: #f5f8f6;
+    color: #0b2e22;
+    scroll-behavior: smooth;
+  }
+
+  *:focus-visible {
+    outline: 2px solid #0f7a4f;
+    outline-offset: 2px;
+  }
+}
+
+.eco-card {
+  background-color: #ffffff;
+  border: 1px solid #e3ebe6;
+  border-radius: 18px;
+  padding: 24px;
+  box-shadow: 0 4px 20px rgba(11, 46, 34, 0.04);
+}
+
+.leaflet-container {
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif !important;
+  border-radius: 12px;
+  z-index: 1;
+}

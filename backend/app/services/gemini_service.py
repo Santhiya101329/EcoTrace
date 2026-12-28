@@ -1,0 +1,322 @@
+"""Gemini AI Assistant backend service.
+SECURITY:
+- GEMINI_API_KEY is read strictly from backend env vars; never exposed to clients.
+- Retrieves ONLY minimal, authorized, role-scoped context from the database.
+- NEVER mutates database records, approves pickups, verifies OTPs, or verifies certificates.
+- Handles missing key, invalid key, quota exhaustion (429), and timeouts gracefully.
+"""
+from typing import Any, Dict, List, Optional
+import httpx
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.models.entities import (
+    Alert,
+    Assignment,
+    Certificate,
+    PickupRequest,
+    RecyclerProfile,
+    User,
+)
+from app.schemas.operations import AiChatMessage, AiSuggestedAction
+
+
+def _build_safe_live_context(db: Session, user: Optional[User]) -> tuple[str, bool]:
+    """Returns strictly scoped minimal context for the authenticated user."""
+    if not user:
+        return (
+            "User is unauthenticated (public visitor). No private account or pickup data available.",
+            False,
+        )
+
+    role = user.role
+    if role == "customer":
+        pickups = (
+            db.query(PickupRequest)
+            .filter(PickupRequest.customer_id == user.id)
+            .order_by(PickupRequest.created_at.desc())
+            .limit(8)
+            .all()
+        )
+        if not pickups:
+            return ("Customer has 0 pickup requests currently.", True)
+        lines = [f"Customer pickup requests ({len(pickups)} recent):"]
+        for p in pickups:
+            lines.append(
+                f"- {p.request_code}: {p.item_name} ({p.category}, qty {p.quantity}), "
+                f"status={p.status}, validation={p.validation_status}, date={p.preferred_date}"
+            )
+        return ("\n".join(lines), True)
+
+    if role == "collector":
+        assignments = (
+            db.query(Assignment)
+            .filter(Assignment.collector_id == user.id, Assignment.is_active.is_(True))
+            .limit(10)
+            .all()
+        )
+        if not assignments:
+            return ("Collector has 0 active assigned pickups.", True)
+        lines = [f"Collector active assignments ({len(assignments)}):"]
+        for a in assignments:
+            p = db.query(PickupRequest).filter(PickupRequest.id == a.pickup_request_id).first()
+            label = f"{p.request_code} ({p.item_name}, {p.city}, slot {p.preferred_time_slot})" if p else a.pickup_request_id
+            lines.append(f"- {label}: assignment_status={a.status}, distance_km={a.distance_km}")
+        return ("\n".join(lines), True)
+
+    if role == "recycler":
+        rec = db.query(RecyclerProfile).filter(RecyclerProfile.user_id == user.id).first()
+        if not rec:
+            return ("Recycler facility profile not yet linked.", True)
+        waiting = (
+            db.query(PickupRequest)
+            .filter(PickupRequest.assigned_recycler_id == rec.id, PickupRequest.status == "collected")
+            .count()
+        )
+        received = (
+            db.query(PickupRequest)
+            .filter(PickupRequest.assigned_recycler_id == rec.id, PickupRequest.status == "received")
+            .count()
+        )
+        pending_certs = (
+            db.query(Certificate)
+            .filter(Certificate.recycler_id == rec.id, Certificate.status == "pending_verification")
+            .count()
+        )
+        return (
+            f"Recycler facility: {rec.facility_name}\n"
+            f"- Items waiting for receipt (collected): {waiting}\n"
+            f"- Items received and awaiting processing: {received}\n"
+            f"- Certificates pending Admin verification: {pending_certs}",
+            True,
+        )
+
+    if role == "admin":
+        pending = db.query(PickupRequest).filter(PickupRequest.status.in_(["pending", "needs_review"])).count()
+        unassigned = db.query(PickupRequest).filter(PickupRequest.status.in_(["approved", "assignment_failed"])).count()
+        open_alerts = db.query(Alert).filter(Alert.status == "open").count()
+        pending_certs = db.query(Certificate).filter(Certificate.status == "pending_verification").count()
+        return (
+            f"Admin platform summary:\n"
+            f"- Pending / needs review requests: {pending}\n"
+            f"- Unassigned / failed assignment requests: {unassigned}\n"
+            f"- Unresolved safety alerts: {open_alerts}\n"
+            f"- Certificates awaiting verification: {pending_certs}",
+            True,
+        )
+
+    return ("No context available for role.", False)
+
+
+def _derive_suggested_actions(message: str, role: str) -> List[AiSuggestedAction]:
+    msg = message.lower()
+    actions: List[AiSuggestedAction] = []
+
+    if role == "customer":
+        if any(w in msg for w in ["book", "schedule", "new pickup"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Book Pickup", target="/customer/book"))
+        if any(w in msg for w in ["my item", "passport", "qr", "certificate", "track"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open My Items / Passports", target="/customer/items"))
+        if any(w in msg for w in ["cancel"]):
+            actions.append(
+                AiSuggestedAction(
+                    type="confirm_required",
+                    label="Review pickup to cancel (requires confirmation)",
+                    target="/customer/dashboard",
+                    requires_confirmation=True,
+                )
+            )
+        if any(w in msg for w in ["complaint", "issue", "problem", "report"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Complaints", target="/customer/complaints"))
+    elif role == "collector":
+        if any(w in msg for w in ["assigned", "pickup", "visit", "pending"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Assigned Pickups", target="/collector/assignments"))
+        if any(w in msg for w in ["trip", "gps", "otp", "handover"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Active Trip", target="/collector/trip"))
+        if any(w in msg for w in ["sos", "safety", "emergency", "check-in"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Safety Center", target="/collector/safety"))
+    elif role == "recycler":
+        if any(w in msg for w in ["scan", "qr"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open QR Scanner", target="/recycler/scan"))
+        if any(w in msg for w in ["incoming", "receipt", "waiting"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Incoming Items", target="/recycler/incoming"))
+        if any(w in msg for w in ["certificate", "upload"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Certificates", target="/recycler/certificates"))
+    elif role == "admin":
+        if any(w in msg for w in ["pending", "review", "unassigned", "request"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Requests Queue", target="/admin/requests"))
+        if any(w in msg for w in ["alert", "safety", "sos"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Safety Alerts", target="/admin/safety-alerts"))
+        if any(w in msg for w in ["bulk", "group", "route"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Open Bulk Pickups", target="/admin/bulk"))
+    else:
+        if any(w in msg for w in ["track", "passport", "qr"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Track an Item", target="/track"))
+        if any(w in msg for w in ["book", "sign in", "login"]):
+            actions.append(AiSuggestedAction(type="navigate", label="Sign In to Book", target="/login"))
+
+    return actions[:3]
+
+
+def _build_system_instruction(role: str, language: str, live_context: str) -> str:
+    lang_rule = (
+        "Reply in Tamil (தமிழ்) with clear, simple wording."
+        if language == "ta"
+        else "Reply in clear, concise English."
+    )
+    return (
+        "You are EcoTrace AI Assistant for the EcoTrace Smart E-Waste Collection and Tracking Platform.\n"
+        f"Current authenticated user role: {role}.\n"
+        f"{lang_rule}\n"
+        "STRICT RULES:\n"
+        "1. Never invent pickup statuses, OTPs, weights, statistics, or certificates.\n"
+        "2. Only use facts provided in LIVE_CONTEXT below; if missing, state clearly that data is unavailable.\n"
+        "3. Never claim you can approve pickups, assign collectors, verify OTPs, change statuses, or verify certificates.\n"
+        "4. Never guarantee emergency service response for SOS alerts; remind collectors they can call 112 in India for emergencies.\n"
+        "5. Never ask customers for estimated weight during booking — weight is measured by collectors/recyclers.\n"
+        "6. Keep answers helpful, concise, and tailored to the user's role.\n"
+        f"\nLIVE_CONTEXT (authorized data only):\n{live_context}\n"
+    )
+
+
+def get_ai_health() -> Dict[str, Any]:
+    configured = bool(
+        settings.gemini_api_key
+        and settings.gemini_api_key.strip()
+        and settings.gemini_api_key != "your_gemini_api_key"
+    )
+    return {
+        "status": "configured" if configured else "unconfigured",
+        "provider": "gemini",
+        "model": settings.gemini_model,
+        "key_present": configured,
+        "note": (
+            "Gemini backend integration is configured."
+            if configured
+            else "GEMINI_API_KEY is not set in backend environment. Core EcoTrace features remain fully operational."
+        ),
+    }
+
+
+async def generate_ai_reply(
+    db: Session,
+    *,
+    message: str,
+    user: Optional[User],
+    language: str = "en",
+    history: Optional[List[AiChatMessage]] = None,
+) -> Dict[str, Any]:
+    role = user.role if user else "public"
+    live_context, live_data_used = _build_safe_live_context(db, user)
+    suggested_actions = _derive_suggested_actions(message, role)
+
+    api_key = (settings.gemini_api_key or "").strip()
+    if not api_key or api_key == "your_gemini_api_key":
+        # Honest fallback message — does NOT pretend Gemini answered
+        return {
+            "reply": (
+                "EcoTrace AI (Gemini) is not configured yet because GEMINI_API_KEY is not set on the server. "
+                "You can continue using all EcoTrace features normally, or configure a free-tier Gemini API key in backend .env."
+            ),
+            "provider": "unconfigured",
+            "model": None,
+            "language": language,
+            "role_context": role,
+            "suggested_actions": [a.model_dump() for a in suggested_actions],
+            "live_data_used": False,
+            "disclaimer": "Live summary unavailable while Gemini is unconfigured. Check your dashboard pages directly.",
+        }
+
+    system_instruction = _build_system_instruction(role, language, live_context)
+    contents: List[Dict[str, Any]] = []
+    for h in (history or [])[-8:]:
+        gemini_role = "model" if h.role == "assistant" else "user"
+        contents.append({"role": gemini_role, "parts": [{"text": h.content[:1000]}]})
+    contents.append({"role": "user", "parts": [{"text": message[: settings.ai_max_message_length]}]})
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent"
+    payload = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 450},
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=18.0) as client:
+            resp = await client.post(url, params={"key": api_key}, json=payload)
+
+        if resp.status_code == 429:
+            return {
+                "reply": (
+                    "The Gemini free-tier quota is temporarily exhausted. "
+                    "Please try again later. All core EcoTrace booking, tracking, and dashboard features remain available."
+                ),
+                "provider": "gemini",
+                "model": settings.gemini_model,
+                "language": language,
+                "role_context": role,
+                "suggested_actions": [a.model_dump() for a in suggested_actions],
+                "live_data_used": False,
+                "disclaimer": "Quota exhausted — no billing was activated.",
+            }
+        if resp.status_code in (401, 403):
+            return {
+                "reply": (
+                    "The configured Gemini API key could not be authorized. "
+                    "Please check GEMINI_API_KEY in backend environment variables. EcoTrace continues working normally."
+                ),
+                "provider": "gemini",
+                "model": settings.gemini_model,
+                "language": language,
+                "role_context": role,
+                "suggested_actions": [a.model_dump() for a in suggested_actions],
+                "live_data_used": False,
+                "disclaimer": "Authentication error with AI provider.",
+            }
+        if resp.status_code >= 400:
+            return {
+                "reply": (
+                    "EcoTrace AI Assistant is temporarily unavailable right now. "
+                    "Please use the navigation menu to continue managing your e-waste requests."
+                ),
+                "provider": "gemini",
+                "model": settings.gemini_model,
+                "language": language,
+                "role_context": role,
+                "suggested_actions": [a.model_dump() for a in suggested_actions],
+                "live_data_used": False,
+                "disclaimer": f"Upstream AI returned HTTP {resp.status_code}.",
+            }
+
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        text = "".join(p.get("text", "") for p in parts).strip()
+        if not text:
+            text = "I could not generate a response for that question. Please try rephrasing."
+
+        return {
+            "reply": text,
+            "provider": "gemini",
+            "model": settings.gemini_model,
+            "language": language,
+            "role_context": role,
+            "suggested_actions": [a.model_dump() for a in suggested_actions],
+            "live_data_used": live_data_used,
+            "disclaimer": "AI cannot approve pickups, verify OTPs, change statuses, or guarantee emergency response.",
+        }
+
+    except (httpx.TimeoutException, httpx.RequestError):
+        return {
+            "reply": (
+                "Could not reach the Gemini service right now. "
+                "All other EcoTrace features continue to work normally."
+            ),
+            "provider": "gemini",
+            "model": settings.gemini_model,
+            "language": language,
+            "role_context": role,
+            "suggested_actions": [a.model_dump() for a in suggested_actions],
+            "live_data_used": False,
+            "disclaimer": "Network error contacting AI provider.",
+        }

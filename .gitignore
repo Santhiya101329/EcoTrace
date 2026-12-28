@@ -1,0 +1,54 @@
+# Environment & Secrets
+.env
+backend/.env
+frontend/.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+coverage/
+*.log
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+backend/.venv/
+backend/venv/
+backend/.pytest_cache/
+.pytest_cache/
+backend/*.db
+backend/*.sqlite3
+backend/uploads/
+uploads/
+*.egg-info/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Additional deployment security
+.env.*
+!.env.example
+
+backend/.env.*
+!backend/.env.example
+
+frontend/.env.*
+!frontend/.env.example
+
+*.db
+*.sqlite
+*.sqlite3
+
+.vercel/

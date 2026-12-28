@@ -1,0 +1,569 @@
+"""Backend end-to-end tests covering auth, RBAC, validation, assignment,
+geofence + OTP handover, QR passport redaction, recycler certificates,
+complaints, safety alerts, bulk grouping, and Gemini AI assistant fallback.
+"""
+from datetime import datetime, timedelta, timezone
+import io
+from unittest.mock import AsyncMock, patch
+from PIL import Image
+from app.models.entities import Assignment, AuditLog, Handover, PickupRequest
+from app.services.assignment_engine import auto_assign_collector
+from app.services.gemini_service import _build_safe_live_context
+
+
+def _sample_pickup(tomorrow: str, **overrides):
+    data = {
+        "category": "Laptop",
+        "item_name": "Dell Latitude 5490",
+        "quantity": 1,
+        "address_line": "18 Anna Salai, Teynampet",
+        "city": "Chennai",
+        "latitude": 13.0418,
+        "longitude": 80.2518,
+        "preferred_date": tomorrow,
+        "preferred_time_slot": "11:00 - 13:00",
+    }
+    data.update(overrides)
+    return data
+
+
+def test_register_login_and_role_protection(client, seeded_actors):
+    # Admin & Recycler self-registration are blocked by schema Literal
+    for forbidden_role in ("admin", "recycler"):
+        res = client.post(
+            "/api/auth/register",
+            json={
+                "email": f"hack_{forbidden_role}@test.dev",
+                "password": "StrongPassword123!",
+                "full_name": "Unauthorized Attempt",
+                "requested_role": forbidden_role,
+            },
+        )
+        assert res.status_code == 422
+
+    # Collector self-application starts pending admin approval (is_approved=False)
+    col_app = client.post(
+        "/api/auth/register",
+        json={
+            "email": "pendingcol@test.dev",
+            "password": "StrongPassword123!",
+            "full_name": "Pending Collector",
+            "requested_role": "collector",
+            "service_city": "Chennai",
+        },
+    )
+    assert col_app.status_code == 201
+    assert col_app.json()["user"]["is_approved"] is False
+    pending_col_token = col_app.json()["access_token"]
+    assert (
+        client.get("/api/collector/assignments", headers={"Authorization": f"Bearer {pending_col_token}"}).status_code
+        == 403
+    )
+
+    # Valid customer registration
+    res = client.post(
+        "/api/auth/register",
+        json={
+            "email": "newcust@test.dev",
+            "password": "StrongPassword123!",
+            "full_name": "New Customer",
+            "requested_role": "customer",
+        },
+    )
+    assert res.status_code == 201
+    token = res.json()["access_token"]
+    assert res.json()["user"]["role"] == "customer"
+
+    # Customer cannot access admin dashboard
+    admin_res = client.get("/api/admin/dashboard", headers={"Authorization": f"Bearer {token}"})
+    assert admin_res.status_code == 403
+
+
+def test_customer_booking_validation_and_isolation(client, seeded_actors):
+    hdr1 = seeded_actors["headers"]["customer"]
+    hdr2 = seeded_actors["headers"]["customer2"]
+
+    res = client.post("/api/pickups", json=_sample_pickup(seeded_actors["tomorrow"]), headers=hdr1)
+    assert res.status_code == 201
+    body = res.json()
+    assert body["status"] == "assigned"  # Auto-validated & auto-assigned!
+    assert body["validation_status"] == "valid"
+    pickup_id = body["id"]
+
+    # Another customer CANNOT view customer1's pickup (IDOR protection)
+    idor_res = client.get(f"/api/pickups/{pickup_id}", headers=hdr2)
+    assert idor_res.status_code == 403
+
+    # Image mismatch sends request to needs_review (NOT auto-rejected)
+    mismatch_res = client.post(
+        "/api/pickups",
+        json=_sample_pickup(
+            seeded_actors["tomorrow"],
+            item_name="Old HP Laptop",
+            preferred_time_slot="14:00 - 16:00",
+            image_predicted_label="Television",
+            image_confidence=0.82,
+        ),
+        headers=hdr1,
+    )
+    assert mismatch_res.status_code == 201
+    assert mismatch_res.json()["status"] == "needs_review"
+
+
+def test_full_end_to_end_handover_passport_and_certificate(client, db, seeded_actors):
+    hdr_cust = seeded_actors["headers"]["customer"]
+    hdr_col1 = seeded_actors["headers"]["collector1"]
+    hdr_rec = seeded_actors["headers"]["recycler"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+
+    # 1. Book pickup
+    created = client.post("/api/pickups", json=_sample_pickup(seeded_actors["tomorrow"]), headers=hdr_cust).json()
+    pickup_id = created["id"]
+    qr_id = created["items"][0]["qr_id"]
+
+    # 2. Collector checks assignment & starts trip
+    assignments = client.get("/api/collector/assignments", headers=hdr_col1).json()
+    assert len(assignments) == 1
+    asg_id = assignments[0]["id"]
+    assert client.post(f"/api/assignments/{asg_id}/accept", headers=hdr_col1).status_code == 200
+    assert client.post(f"/api/assignments/{asg_id}/start-trip", headers=hdr_col1).status_code == 200
+
+    # 3. Outside geofence MUST fail
+    far = client.post(
+        f"/api/assignments/{asg_id}/arrived",
+        json={"latitude": 13.2000, "longitude": 80.2518, "accuracy_meters": 15},
+        headers=hdr_col1,
+    )
+    assert far.status_code == 400
+
+    # 4. Inside geofence succeeds
+    near = client.post(
+        f"/api/assignments/{asg_id}/arrived",
+        json={"latitude": 13.0419, "longitude": 80.2519, "accuracy_meters": 12},
+        headers=hdr_col1,
+    )
+    assert near.status_code == 200
+    handover_id = near.json()["handover_id"]
+
+    # 5. Customer generates OTP
+    otp_res = client.post(f"/api/handovers/{handover_id}/generate-otp", headers=hdr_cust).json()
+    otp = otp_res["otp"]
+    assert len(otp) == 6
+
+    # 6. Wrong OTP rejected
+    bad_otp = client.post(
+        f"/api/handovers/{handover_id}/verify-otp",
+        json={"otp": "000000" if otp != "000000" else "999999"},
+        headers=hdr_col1,
+    )
+    assert bad_otp.status_code == 400
+
+    # 7. Expired OTP rejected
+    h_row = db.query(Handover).filter(Handover.id == handover_id).first()
+    h_row.otp_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db.commit()
+    exp_otp = client.post(f"/api/handovers/{handover_id}/verify-otp", json={"otp": otp}, headers=hdr_col1)
+    assert exp_otp.status_code == 400
+
+    # Reset expiry & verify valid OTP
+    h_row.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+    db.commit()
+    ok_otp = client.post(f"/api/handovers/{handover_id}/verify-otp", json={"otp": otp}, headers=hdr_col1)
+    assert ok_otp.status_code == 200
+
+    # 8. Complete handover with actual measured weight
+    done = client.post(
+        f"/api/assignments/{asg_id}/complete",
+        json={"collector_confirmed": True, "customer_confirmed": True, "actual_measured_weight_kg": 2.4},
+        headers=hdr_col1,
+    )
+    assert done.status_code == 200
+    assert done.json()["status"] == "collected"
+
+    # 9. Public QR passport never leaks private address/email
+    passport = client.get(f"/api/passports/{qr_id}").json()
+    assert passport["current_status"] == "collected"
+    assert "Anna Salai" not in str(passport)
+    assert "cust1@test.dev" not in str(passport)
+
+    # 10. Recycler confirms receipt & processes
+    item_id = created["items"][0]["id"]
+    rec_rx = client.post(
+        f"/api/recycler/records/{item_id}/receive",
+        json={"received_quantity": 1, "actual_measured_weight_kg": 2.35},
+        headers=hdr_rec,
+    )
+    assert rec_rx.status_code == 200
+    assert rec_rx.json()["weight_verified"] is True
+
+    proc = client.post(
+        f"/api/recycler/records/{item_id}/processing",
+        json={"processing_notes": "Battery safely isolated and PCB sent to authorized smelter."},
+        headers=hdr_rec,
+    )
+    assert proc.status_code == 200
+
+    # 11. Certificate upload defaults to pending_verification; ONLY Admin can verify
+    cert_res = client.post(
+        f"/api/recycler/records/{item_id}/certificate",
+        json={"file_url": "/uploads/certs/demo.pdf", "file_name": "demo.pdf"},
+        headers=hdr_rec,
+    )
+    assert cert_res.status_code == 200
+    assert cert_res.json()["status"] == "pending_verification"
+    cert_id = cert_res.json()["id"]
+
+    # Recycler blocked from verifying own certificate
+    assert client.post(
+        f"/api/admin/certificates/{cert_id}/verify",
+        json={"decision": "verified"},
+        headers=hdr_rec,
+    ).status_code == 403
+
+    # Admin verifies certificate
+    assert client.post(
+        f"/api/admin/certificates/{cert_id}/verify",
+        json={"decision": "verified", "verification_notes": "Matched facility manifest."},
+        headers=hdr_admin,
+    ).status_code == 200
+
+    # Audit logs exist
+    assert db.query(AuditLog).count() >= 4
+
+
+def test_collector_rejection_triggers_reassignment(client, seeded_actors):
+    hdr_cust = seeded_actors["headers"]["customer"]
+    hdr_col1 = seeded_actors["headers"]["collector1"]
+    hdr_col2 = seeded_actors["headers"]["collector2"]
+
+    client.post("/api/pickups", json=_sample_pickup(seeded_actors["tomorrow"]), headers=hdr_cust)
+    col1_asg = client.get("/api/collector/assignments", headers=hdr_col1).json()[0]
+    rej = client.post(
+        f"/api/assignments/{col1_asg['id']}/reject",
+        json={"reason": "Vehicle maintenance"},
+        headers=hdr_col1,
+    )
+    assert rej.status_code == 200
+    assert rej.json()["reassigned"] is True
+
+    col2_asgs = client.get("/api/collector/assignments", headers=hdr_col2).json()
+    assert len(col2_asgs) == 1
+    assert col2_asgs[0]["is_active"] is True
+
+
+def test_complaints_sos_and_ai_unconfigured_graceful_fallback(client, seeded_actors):
+    hdr_cust = seeded_actors["headers"]["customer"]
+    hdr_col = seeded_actors["headers"]["collector1"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+
+    # Complaint flow
+    c_res = client.post(
+        "/api/complaints",
+        json={"category": "Other issue", "subject": "Late arrival", "description": "Collector delayed by 20 mins."},
+        headers=hdr_cust,
+    )
+    assert c_res.status_code == 201
+    cid = c_res.json()["id"]
+    assert client.patch(
+        f"/api/admin/complaints/{cid}",
+        json={"status": "resolved", "resolution_notes": "Apologized and resolved."},
+        headers=hdr_admin,
+    ).status_code == 200
+
+    # SOS alert
+    sos = client.post("/api/safety/sos", json={"message": "Need help urgently"}, headers=hdr_col)
+    assert sos.status_code == 201
+    assert sos.json()["emergency_number_india"] == "112"
+
+    # Gemini AI health & chat when key is missing (never breaks app!)
+    health = client.get("/api/ai/health").json()
+    assert health["status"] == "unconfigured"
+
+    chat = client.post("/api/ai/chat", json={"message": "Where is my pickup?", "language": "en"}, headers=hdr_cust)
+    assert chat.status_code == 200
+    assert chat.json()["provider"] == "unconfigured"
+
+
+def test_image_validation_duplicate_detection_and_bulk_grouping(client, db, seeded_actors):
+    hdr_cust = seeded_actors["headers"]["customer"]
+    hdr_cust2 = seeded_actors["headers"]["customer2"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+
+    # Create valid in-memory PNG image
+    img = Image.new("RGB", (64, 64), color=(15, 122, 79))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    # Upload laptop image (filename mismatch with Television -> needs_review, not rejected)
+    val_res = client.post(
+        "/api/validation/image",
+        data={"category": "Laptop", "item_name": "Test Device"},
+        files={"file": ("smart_tv.png", png_bytes, "image/png")},
+        headers=hdr_cust,
+    )
+    assert val_res.status_code == 200
+    val_body = val_res.json()
+    assert val_body["match_status"] == "mismatch"
+    assert val_body["outcome"] == "needs_review"
+
+    # Reject malicious spoofed MIME file
+    bad_file = client.post(
+        "/api/validation/image",
+        data={"category": "Laptop", "item_name": "Bad"},
+        files={"file": ("evil.png", b"NOT_A_PNG_SCRIPT", "image/png")},
+        headers=hdr_cust,
+    )
+    assert bad_file.status_code == 400
+
+    # Book two compatible nearby pickups -> test bulk grouping (<= 2 km)
+    r1 = client.post(
+        "/api/pickups",
+        json=_sample_pickup(seeded_actors["tomorrow"], item_name="Laptop A", photo_hash=val_body["photo_hash"]),
+        headers=hdr_cust,
+    )
+    r2 = client.post(
+        "/api/pickups",
+        json=_sample_pickup(seeded_actors["tomorrow"], item_name="Laptop B", latitude=13.0422, longitude=80.2521),
+        headers=hdr_cust2,
+    )
+    assert r1.status_code == 201 and r2.status_code == 201
+
+    # Duplicate image hash submitted by cust2 should be flagged for review (not auto-rejected)
+    dup_img_res = client.post(
+        "/api/pickups",
+        json=_sample_pickup(
+            seeded_actors["tomorrow"],
+            item_name="Laptop C",
+            preferred_time_slot="14:00 - 16:00",
+            photo_hash=val_body["photo_hash"],
+        ),
+        headers=hdr_cust2,
+    )
+    assert dup_img_res.status_code == 201
+    assert dup_img_res.json()["status"] == "needs_review"
+
+    # Admin bulk pickup grouping
+    gen = client.post("/api/admin/bulk-groups/generate", json={"distance_threshold_km": 2.0}, headers=hdr_admin)
+    assert gen.status_code == 200
+    assert gen.json()["created_count"] >= 1
+    groups = client.get("/api/admin/bulk-groups", headers=hdr_admin).json()
+    assert len(groups) >= 1
+    assert client.post(f"/api/admin/bulk-groups/{groups[0]['id']}/approve", json={}, headers=hdr_admin).status_code == 200
+
+
+def test_assignment_race_guard_admin_provisioning_and_impact_metrics(client, db, seeded_actors):
+    hdr_cust = seeded_actors["headers"]["customer"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+
+    # Booking creates 1 active assignment; calling auto_assign_collector again returns the same active assignment (no duplicate)
+    created = client.post("/api/pickups", json=_sample_pickup(seeded_actors["tomorrow"]), headers=hdr_cust).json()
+    pickup = db.query(PickupRequest).filter(PickupRequest.id == created["id"]).first()
+    first_asg = db.query(Assignment).filter(Assignment.pickup_request_id == pickup.id, Assignment.is_active.is_(True)).all()
+    assert len(first_asg) == 1
+
+    second_call = auto_assign_collector(db, pickup, actor_role="system")
+    assert second_call.id == first_asg[0].id
+    assert db.query(Assignment).filter(Assignment.pickup_request_id == pickup.id, Assignment.is_active.is_(True)).count() == 1
+
+    # Admin can provision a new Authorized Recycler & approve a pending collector
+    rec_create = client.post(
+        "/api/admin/recyclers",
+        json={
+            "email": "newrec@test.dev",
+            "password": "StrongPassword123!",
+            "full_name": "New Recycler Ops",
+            "facility_name": "EcoRecycle South",
+            "authorization_license_no": "TNPCB-999",
+            "service_city": "Chennai",
+            "address": "Guindy, Chennai",
+        },
+        headers=hdr_admin,
+    )
+    assert rec_create.status_code == 201
+    assert rec_create.json()["is_authorized"] is True
+
+    # Impact dashboard returns honest zeroed/documented response
+    impact = client.get("/api/dashboard/impact").json()
+    assert "verified_actual_weight_kg" in impact
+    assert "ESTIMATE" in impact["impact_estimate_note"]
+
+
+def test_gemini_ai_quota_invalid_key_and_role_data_isolation(client, db, seeded_actors, monkeypatch):
+    from app.core.config import settings
+
+    hdr_cust1 = seeded_actors["headers"]["customer"]
+    hdr_cust2 = seeded_actors["headers"]["customer2"]
+
+    # Customer 1 creates a pickup; Customer 2 creates a different pickup
+    client.post("/api/pickups", json=_sample_pickup(seeded_actors["tomorrow"], item_name="SecretLaptopCust1"), headers=hdr_cust1)
+    client.post("/api/pickups", json=_sample_pickup(seeded_actors["tomorrow"], item_name="SecretPhoneCust2", category="Smartphone"), headers=hdr_cust2)
+
+    # Role-scoped context MUST isolate customer1 from customer2
+    ctx1, used1 = _build_safe_live_context(db, seeded_actors["customer"])
+    assert used1 is True
+    assert "SecretLaptopCust1" in ctx1
+    assert "SecretPhoneCust2" not in ctx1
+
+    # Simulate configured Gemini key returning 429 Quota Exhausted & 401 Invalid Key
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-test-key")
+
+    class MockResp:
+        def __init__(self, status_code, data=None):
+            self.status_code = status_code
+            self._data = data or {}
+
+        def json(self):
+            return self._data
+
+    with patch("app.services.gemini_service.httpx.AsyncClient.post", new=AsyncMock(return_value=MockResp(429))):
+        r429 = client.post("/api/ai/chat", json={"message": "Where is my pickup?", "language": "en"}, headers=hdr_cust1)
+        assert r429.status_code == 200
+        assert "quota" in r429.json()["reply"].lower()
+
+    with patch("app.services.gemini_service.httpx.AsyncClient.post", new=AsyncMock(return_value=MockResp(401))):
+        r401 = client.post("/api/ai/voice-query", json={"transcript": "என் பொருள் எங்கே?", "language": "ta"}, headers=hdr_cust1)
+        assert r401.status_code == 200
+        assert "authorized" in r401.json()["reply"].lower()
+
+    ok_payload = {"candidates": [{"content": {"parts": [{"text": "Your Dell/SecretLaptopCust1 is currently assigned."}]}}]}
+    with patch("app.services.gemini_service.httpx.AsyncClient.post", new=AsyncMock(return_value=MockResp(200, ok_payload))):
+        r200 = client.post("/api/ai/chat", json={"message": "Status?", "language": "en"}, headers=hdr_cust1)
+        assert r200.status_code == 200
+        assert r200.json()["live_data_used"] is True
+        assert "assigned" in r200.json()["reply"].lower()
+
+
+def test_private_storage_signed_url_access_and_admin_user_management(client, db, seeded_actors):
+    from app.core.config import settings
+
+    hdr_cust1 = seeded_actors["headers"]["customer"]
+    hdr_cust2 = seeded_actors["headers"]["customer2"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+
+    # Create pickup with private storage:// photo reference
+    created = client.post(
+        "/api/pickups",
+        json=_sample_pickup(seeded_actors["tomorrow"], photo_url="storage://ecotrace-uploads/items/test123.png"),
+        headers=hdr_cust1,
+    ).json()
+    pickup_id = created["id"]
+
+    # Mock Supabase storage signing endpoint
+    class SignMockResp:
+        status_code = 200
+
+        def json(self):
+            return {"signedURL": "/object/sign/ecotrace-uploads/items/test123.png?token=signed-demo-tok"}
+
+    with patch("app.integrations.supabase_client.settings.supabase_url", "https://demo.supabase.co"), patch(
+        "app.integrations.supabase_client.settings.supabase_service_role_key", "srv-demo"
+    ), patch("app.integrations.supabase_client.httpx.AsyncClient.post", new=AsyncMock(return_value=SignMockResp())):
+        # Customer 2 MUST be denied (403)
+        denied = client.get(f"/api/files/signed-url?pickup_id={pickup_id}", headers=hdr_cust2)
+        assert denied.status_code == 403
+
+        # Owning customer gets signed URL
+        ok = client.get(f"/api/files/signed-url?pickup_id={pickup_id}", headers=hdr_cust1)
+        assert ok.status_code == 200
+        assert "token=signed-demo-tok" in ok.json()["signed_url"]
+
+    # Admin user management: list & toggle customer2 active state
+    users = client.get("/api/admin/users", headers=hdr_admin)
+    assert users.status_code == 200
+    assert len(users.json()) >= 5
+
+    cust2_id = seeded_actors["customer2"].id
+    toggled = client.post(f"/api/admin/users/{cust2_id}/toggle-active", headers=hdr_admin)
+    assert toggled.status_code == 200
+    assert toggled.json()["is_active"] is False
+
+    # Deactivated user cannot access protected routes
+    assert client.get("/api/me", headers=hdr_cust2).status_code == 401
+    assert settings.supabase_storage_bucket == "ecotrace-uploads"
+
+
+def test_pagination_admin_user_patch_and_customer_impact_isolation(client, db, seeded_actors):
+    hdr_cust1 = seeded_actors["headers"]["customer"]
+    hdr_cust2 = seeded_actors["headers"]["customer2"]
+    hdr_col1 = seeded_actors["headers"]["collector1"]
+    hdr_rec = seeded_actors["headers"]["recycler"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+
+    # Create 3 pickups for customer1
+    created_ids = []
+    slots = ["09:00 - 11:00", "11:00 - 13:00", "14:00 - 16:00"]
+    for i, slot in enumerate(slots):
+        res = client.post(
+            "/api/pickups",
+            json=_sample_pickup(seeded_actors["tomorrow"], item_name=f"PagedLaptop-{i}", preferred_time_slot=slot),
+            headers=hdr_cust1,
+        )
+        assert res.status_code == 201
+        created_ids.append(res.json())
+
+    # Paginated listing check: page=1, page_size=2 -> 2 items, 3 total, 2 pages
+    p1 = client.get("/api/pickups?paginated=true&page=1&page_size=2", headers=hdr_cust1)
+    assert p1.status_code == 200
+    assert len(p1.json()["items"]) == 2
+    assert p1.json()["total_records"] == 3
+    assert p1.json()["total_pages"] == 2
+
+    p2 = client.get("/api/pickups?paginated=true&page=2&page_size=2", headers=hdr_cust1)
+    assert p2.status_code == 200
+    assert len(p2.json()["items"]) == 1
+
+    # Out-of-bounds page returns empty items cleanly, invalid page=0 returns 422
+    p_empty = client.get("/api/pickups?paginated=true&page=5&page_size=2", headers=hdr_cust1)
+    assert p_empty.status_code == 200
+    assert p_empty.json()["items"] == []
+    assert client.get("/api/pickups?paginated=true&page=0&page_size=2", headers=hdr_cust1).status_code == 422
+
+    # Admin user PATCH updates name & blocks non-admin + blocks self-demotion
+    cust2_id = seeded_actors["customer2"].id
+    assert client.patch(f"/api/admin/users/{cust2_id}", json={"full_name": "Hack"}, headers=hdr_cust1).status_code == 403
+    upd = client.patch(
+        f"/api/admin/users/{cust2_id}",
+        json={"full_name": "Updated Customer Two", "phone": "+919900000002"},
+        headers=hdr_admin,
+    )
+    assert upd.status_code == 200
+    assert upd.json()["full_name"] == "Updated Customer Two"
+
+    admin_id = seeded_actors["admin"].id
+    assert client.patch(f"/api/admin/users/{admin_id}", json={"role": "customer"}, headers=hdr_admin).status_code == 400
+
+    # Complete handover + recycler verification for customer1's first item ONLY
+    asgs = client.get("/api/collector/assignments", headers=hdr_col1).json()
+    target_asg = next(a for a in asgs if a["pickup_request_id"] == created_ids[0]["id"])
+    client.post(f"/api/assignments/{target_asg['id']}/accept", headers=hdr_col1)
+    client.post(f"/api/assignments/{target_asg['id']}/start-trip", headers=hdr_col1)
+    arr = client.post(
+        f"/api/assignments/{target_asg['id']}/arrived",
+        json={"latitude": 13.0418, "longitude": 80.2518, "accuracy_meters": 10},
+        headers=hdr_col1,
+    ).json()
+    otp = client.post(f"/api/handovers/{arr['handover_id']}/generate-otp", headers=hdr_cust1).json()["otp"]
+    client.post(f"/api/handovers/{arr['handover_id']}/verify-otp", json={"otp": otp}, headers=hdr_col1)
+    client.post(
+        f"/api/assignments/{target_asg['id']}/complete",
+        json={"collector_confirmed": True, "customer_confirmed": True, "actual_measured_weight_kg": 2.0},
+        headers=hdr_col1,
+    )
+    item_id = created_ids[0]["items"][0]["id"]
+    client.post(
+        f"/api/recycler/records/{item_id}/receive",
+        json={"received_quantity": 1, "actual_measured_weight_kg": 2.0},
+        headers=hdr_rec,
+    )
+
+    # Customer 1 impact reflects their completed pickup; Customer 2 impact stays strictly isolated at 0!
+    imp1 = client.get("/api/dashboard/impact", headers=hdr_cust1).json()
+    imp2 = client.get("/api/dashboard/impact", headers=hdr_cust2).json()
+    assert imp1["scope"] == "customer"
+    assert imp1["total_collected_items"] == 1
+    assert imp1["verified_actual_weight_kg"] == 2.0
+    assert imp2["scope"] == "customer"
+    assert imp2["has_completed_pickups"] is False
+    assert imp2["total_collected_items"] == 0
+
