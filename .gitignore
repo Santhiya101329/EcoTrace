@@ -52,3 +52,6 @@ frontend/.env.*
 *.sqlite3
 
 .vercel/
+
+# TypeScript generated files
+*.tsbuildinfo
