@@ -24,12 +24,12 @@
 5. **Production Hardening & Phase 4 RLS Context Preparation:**
    - Normalized `VITE_API_BASE_URL` in `frontend/src/services/api.ts` and `CORS_ORIGINS` trailing slashes in `backend/app/core/config.py`.
    - Disabled Sample Preview Mode (`IS_PREVIEW_ALLOWED`) in production builds (`frontend/src/hooks/useAuth.tsx`, `LoginPage.tsx`, `TrackPassportPage.tsx`) so production builds have zero demo/fake login buttons (verified tree-shaken out of `frontend/dist`).
-   - Added startup production JWT warning, structured logging, and global 500 JSON handler in `backend/app/main.py`; updated `render.yaml`.
-   - Prepared `database/migrations/003_rls_transaction_context.sql` (restricted `NOBYPASSRLS` role `ecotrace_app` + transaction-local `app.current_user_id`/`app.current_user_role` GUC support) and gated `backend/app/core/rls.py` (`ENFORCE_DB_RLS=false` until `003_rls_transaction_context.sql` is reviewed and applied on Supabase).
+   - Added startup production JWT warning, structured logging, global 500 JSON handler, and non-production gating of `/uploads` static mount in `backend/app/main.py`; cached Supabase JWKS with empty-URL guard in `backend/app/core/security.py`; pinned `PYTHON_VERSION: "3.12.8"` in `render.yaml`.
+   - Prepared `database/migrations/003_rls_transaction_context.sql` (least-privilege grants for `ecotrace_app` (`NOBYPASSRLS`), transaction-local `app.current_user_id`/`app.current_user_role` GUC support, and role/ownership-scoped DML policies) and isolated internal system-task DB scopes (`system_task_db` in `backend/app/core/rls.py`), keeping `ENFORCE_DB_RLS=false` until `003_rls_transaction_context.sql` is applied on production Supabase.
 6. **Test & Build Results (Executed After Latest Edits):**
-   - **Backend `pytest -v`:** **11 / 11 passed** (`15.46s`) in `backend/tests/test_ecotrace_suite.py`.
-   - **Frontend `tsc -b && vite build`:** **Passed** (`11.90s`), 0 secrets and 0 preview-mode strings in bundle (`frontend/dist`).
-   - **Frontend `vitest run`:** **7 / 7 passed** (`11.26s`) in `frontend/src/__tests__/EcoTrace.test.tsx`.
+   - **Backend `pytest -v`:** **11 / 11 passed** (`14.99s`) in `backend/tests/test_ecotrace_suite.py`.
+   - **Frontend `tsc -b && vite build`:** **Passed** (`10.91s`), 0 secrets and 0 preview-mode strings in bundle (`frontend/dist`).
+   - **Frontend `vitest run`:** **7 / 7 passed** (`5.26s`) in `frontend/src/__tests__/EcoTrace.test.tsx`.
    - **Live FastAPI + Supabase DB + Private Storage E2E:** **Passed** (`HEALTH:200`, `DOCS:200`, `CORS:http://localhost:5173`, `REG:201`, `PICKUP:201`, `PASSPORT:200`, `UPLOAD:200`, `SIGNED_OWNER:200`, `SIGNED_OTHER:403`, `FETCH:200`, `CLEANUP:OK`).
 
 ## Remaining Manual Setup / Approval

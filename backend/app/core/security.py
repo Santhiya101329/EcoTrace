@@ -1,8 +1,9 @@
 
 """Password hashing, JWT issuance/verification (local HS256 & Supabase JWT)."""
 
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from jose import JWTError, jwk, jwt
@@ -11,6 +12,24 @@ from passlib.context import CryptContext
 from app.core.config import settings
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+_jwks_cache: Dict[str, Any] = {"url": "", "expires_at": 0.0, "keys": []}
+
+
+def _get_supabase_jwks_keys() -> List[Dict[str, Any]]:
+    base_url = (settings.supabase_url or "").strip().rstrip("/")
+    if not base_url or "YOUR_PROJECT_REF" in base_url:
+        return []
+    jwks_url = f"{base_url}/auth/v1/.well-known/jwks.json"
+    now = time.monotonic()
+    if _jwks_cache["url"] == jwks_url and _jwks_cache["expires_at"] > now and _jwks_cache["keys"]:
+        return _jwks_cache["keys"]
+    response = httpx.get(jwks_url, timeout=5.0)
+    response.raise_for_status()
+    keys = response.json().get("keys", [])
+    _jwks_cache["url"] = jwks_url
+    _jwks_cache["expires_at"] = now + 300.0
+    _jwks_cache["keys"] = keys
+    return keys
 
 
 def hash_password(plain_password: str) -> str:
@@ -76,22 +95,16 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         except JWTError:
             pass
 
-    # 3. Verify Supabase ES256 tokens using the public JWKS
+    # 3. Verify Supabase ES256 tokens using cached public JWKS
     try:
         header = jwt.get_unverified_header(token)
 
         if header.get("alg") != "ES256" or not header.get("kid"):
             return None
 
-        jwks_url = (
-            settings.supabase_url.rstrip("/")
-            + "/auth/v1/.well-known/jwks.json"
-        )
-
-        response = httpx.get(jwks_url, timeout=5.0)
-        response.raise_for_status()
-
-        keys = response.json().get("keys", [])
+        keys = _get_supabase_jwks_keys()
+        if not keys:
+            return None
 
         signing_key = next(
             (

@@ -610,4 +610,16 @@ def test_production_cors_rls_context_and_health_endpoints(client, db, monkeypatc
     assert "set_config('app.current_user_role', :role, true)" in executed[2][0]
     assert executed[2][1] == {"role": "collector"}
 
+    # 5. Production mode omits static /uploads mount and empty supabase_url short-circuits JWKS safely
+    from app.core import security as sec_mod
+    from app import main as main_mod
+
+    monkeypatch.setattr(sec_mod.settings, "supabase_url", "")
+    assert sec_mod._get_supabase_jwks_keys() == []
+
+    monkeypatch.setattr(main_mod.settings, "app_env", "production")
+    prod_app = main_mod.create_app()
+    assert not any(getattr(r, "path", None) == "/uploads" for r in prod_app.routes)
+
+
 

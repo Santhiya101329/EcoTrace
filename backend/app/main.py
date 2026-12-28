@@ -70,10 +70,11 @@ def create_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
-    # Mount local uploads strictly in local mode (in production use Supabase Storage)
-    upload_path = Path(settings.local_upload_dir)
-    upload_path.mkdir(parents=True, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=str(upload_path)), name="uploads")
+    # Mount local uploads strictly in non-production mode (in production use private Supabase Storage signed URLs)
+    if settings.app_env.lower() != "production":
+        upload_path = Path(settings.local_upload_dir)
+        upload_path.mkdir(parents=True, exist_ok=True)
+        app.mount("/uploads", StaticFiles(directory=str(upload_path)), name="uploads")
 
     prefix = settings.api_prefix
     app.include_router(health.router, prefix=prefix)
