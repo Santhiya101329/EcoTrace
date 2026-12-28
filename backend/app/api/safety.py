@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
 from app.core.database import get_db
+from app.core.rls import system_task_db
 from app.models.entities import Alert, CollectorProfile, TrustedContact, User
 from app.repositories.audit_repo import record_audit_log
 from app.schemas.operations import (
@@ -37,18 +38,6 @@ def trigger_sos(
     db.add(alert)
     db.flush()
 
-    admins = db.query(User).filter(User.role == "admin", User.is_active.is_(True)).all()
-    for admin in admins:
-        create_notification(
-            db,
-            user_id=admin.id,
-            title="CRITICAL SOS Alert",
-            body=f"Collector {current_user.full_name}: {payload.message}",
-            notification_type="safety_sos",
-            related_entity_type="alert",
-            related_entity_id=alert.id,
-        )
-
     record_audit_log(
         db,
         actor_id=current_user.id,
@@ -60,6 +49,21 @@ def trigger_sos(
     )
     db.commit()
     db.refresh(alert)
+
+    with system_task_db(db) as sys_db:
+        admins = sys_db.query(User).filter(User.role == "admin", User.is_active.is_(True)).all()
+        for admin in admins:
+            create_notification(
+                sys_db,
+                user_id=admin.id,
+                title="CRITICAL SOS Alert",
+                body=f"Collector {current_user.full_name}: {payload.message}",
+                notification_type="safety_sos",
+                related_entity_type="alert",
+                related_entity_id=alert.id,
+            )
+        if admins:
+            sys_db.commit()
     return {
         "id": alert.id,
         "alert_type": alert.alert_type,

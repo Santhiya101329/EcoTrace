@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
+from app.core.rls import system_task_db
 from app.models.entities import Assignment, Item, PickupRequest, PickupStatusHistory, RequestValidationResult, User
 from app.repositories.audit_repo import record_audit_log, record_status_change
 from app.schemas.pickup import (
@@ -105,19 +106,21 @@ def create_pickup(
     db.refresh(pickup)
 
     # Queue persistent job for automated validation + smart collector assignment
-    enqueue_job(
-        db,
-        job_type="validate_and_assign_pickup",
-        idempotency_key=f"validate_assign:{pickup.id}",
-        payload={
-            "pickup_request_id": pickup.id,
-            "image_predicted_label": payload.image_predicted_label,
-            "image_confidence": payload.image_confidence,
-        },
-    )
+    with system_task_db(db) as sys_db:
+        enqueue_job(
+            sys_db,
+            job_type="validate_and_assign_pickup",
+            idempotency_key=f"validate_assign:{pickup.id}",
+            payload={
+                "pickup_request_id": pickup.id,
+                "image_predicted_label": payload.image_predicted_label,
+                "image_confidence": payload.image_confidence,
+            },
+        )
+        if process_immediately:
+            drain_queue(sys_db, max_jobs=5)
 
     if process_immediately:
-        drain_queue(db, max_jobs=5)
         db.refresh(pickup)
 
     return PickupResponse.model_validate(pickup)
@@ -248,25 +251,6 @@ def cancel_pickup(
     for item in pickup.items:
         item.passport_status = "cancelled"
 
-    active_assignment = (
-        db.query(Assignment)
-        .filter(Assignment.pickup_request_id == pickup.id, Assignment.is_active.is_(True))
-        .first()
-    )
-    if active_assignment:
-        active_assignment.status = "cancelled"
-        active_assignment.is_active = False
-        if current_user.id and active_assignment.collector_id:
-            from app.models.entities import CollectorProfile
-
-            prof = (
-                db.query(CollectorProfile)
-                .filter(CollectorProfile.user_id == active_assignment.collector_id)
-                .first()
-            )
-            if prof and prof.active_workload > 0:
-                prof.active_workload -= 1
-
     record_status_change(
         db,
         pickup_request_id=pickup.id,
@@ -286,5 +270,27 @@ def cancel_pickup(
         details={"reason": payload.reason},
     )
     db.commit()
+
+    with system_task_db(db) as sys_db:
+        sys_assignment = (
+            sys_db.query(Assignment)
+            .filter(Assignment.pickup_request_id == pickup.id, Assignment.is_active.is_(True))
+            .first()
+        )
+        if sys_assignment:
+            sys_assignment.status = "cancelled"
+            sys_assignment.is_active = False
+            if sys_assignment.collector_id:
+                from app.models.entities import CollectorProfile
+
+                prof = (
+                    sys_db.query(CollectorProfile)
+                    .filter(CollectorProfile.user_id == sys_assignment.collector_id)
+                    .first()
+                )
+                if prof and prof.active_workload > 0:
+                    prof.active_workload -= 1
+            sys_db.commit()
+
     db.refresh(pickup)
     return PickupResponse.model_validate(pickup)

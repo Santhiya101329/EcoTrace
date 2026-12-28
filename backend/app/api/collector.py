@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import require_roles
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.rls import system_task_db
 from app.models.entities import (
     Assignment,
     CollectorProfile,
@@ -159,27 +160,34 @@ def reject_assignment(
     db.commit()
 
     # Automatic reassignment excluding collectors who already rejected this pickup
-    reassigned = None
+    reassigned_id = None
+    final_pickup_status = pickup.status if pickup else None
     if pickup:
-        past_collectors = {
-            a.collector_id
-            for a in db.query(Assignment)
-            .filter(Assignment.pickup_request_id == pickup.id, Assignment.status == "rejected")
-            .all()
-        }
-        reassigned = auto_assign_collector(
-            db,
-            pickup,
-            exclude_collector_ids=past_collectors,
-            actor_role="system",
-        )
+        pickup_id_val = pickup.id
+        with system_task_db(db) as sys_db:
+            sys_pickup = sys_db.query(PickupRequest).filter(PickupRequest.id == pickup_id_val).first()
+            if sys_pickup:
+                past_collectors = {
+                    a.collector_id
+                    for a in sys_db.query(Assignment)
+                    .filter(Assignment.pickup_request_id == sys_pickup.id, Assignment.status == "rejected")
+                    .all()
+                }
+                reassigned = auto_assign_collector(
+                    sys_db,
+                    sys_pickup,
+                    exclude_collector_ids=past_collectors,
+                    actor_role="system",
+                )
+                reassigned_id = reassigned.id if reassigned else None
+                final_pickup_status = sys_pickup.status
 
     return {
         "id": assignment.id,
         "status": "rejected",
-        "reassigned": reassigned is not None,
-        "new_assignment_id": reassigned.id if reassigned else None,
-        "pickup_status": pickup.status if pickup else None,
+        "reassigned": reassigned_id is not None,
+        "new_assignment_id": reassigned_id,
+        "pickup_status": final_pickup_status,
     }
 
 

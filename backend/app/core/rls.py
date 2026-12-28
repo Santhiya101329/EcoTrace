@@ -4,8 +4,10 @@ Sets PostgreSQL transaction-local role and identity variables via SET LOCAL / se
 so pooled connections automatically reset identity at transaction commit or rollback.
 Active when settings.enforce_db_rls is True and connected to PostgreSQL.
 """
+from contextlib import contextmanager
+
 from sqlalchemy import Connection, event, text
-from sqlalchemy.orm import Session, SessionTransaction
+from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 
 from app.core.config import settings
 
@@ -51,3 +53,23 @@ def apply_rls_context(db: Session, user_id: str, role: str) -> bool:
     conn = db.connection()
     _exec_local_rls(conn, str(user_id), str(role))
     return True
+
+
+@contextmanager
+def system_task_db(db: Session):
+    """Short-lived session for internal automated worker/dedup tasks without user RLS leak.
+
+    On SQLite or when ENFORCE_DB_RLS is False, reuses the caller's session directly so
+    test fixtures stay isolated on their in-memory/temp engine.
+    """
+    bind = db.get_bind()
+    if not settings.enforce_db_rls or bind is None or bind.dialect.name != "postgresql":
+        yield db
+        return
+
+    sys_session_factory = sessionmaker(autocommit=False, autoflush=False, bind=bind)
+    sys_db = sys_session_factory()
+    try:
+        yield sys_db
+    finally:
+        sys_db.close()

@@ -7,6 +7,7 @@ from app.api.deps import get_current_user
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.rate_limit import rate_limiter
+from app.core.rls import system_task_db
 from app.models.entities import (
     Assignment,
     Certificate,
@@ -42,13 +43,14 @@ async def validate_image_endpoint(
     rate_limiter.check(f"imgval:{current_user.id}", max_requests=20, window_seconds=60)
     content, content_type = await validate_and_read_upload(file, allow_pdf=False)
 
-    verification = verify_item_image(
-        db=db,
-        selected_category=category,
-        item_name=item_name,
-        filename=file.filename or "upload.jpg",
-        content=content,
-    )
+    with system_task_db(db) as sys_db:
+        verification = verify_item_image(
+            db=sys_db,
+            selected_category=category,
+            item_name=item_name,
+            filename=file.filename or "upload.jpg",
+            content=content,
+        )
     photo_ref, saved_name = await save_upload_file(content, content_type, folder="items")
     signed_preview_url = await resolve_authorized_file_url(photo_ref, expires_in=1800)
     return {
