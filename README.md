@@ -25,7 +25,7 @@ EcoTrace manages the complete chain of custody (no repair services):
 | Screenshot-aligned Design System (Plus Jakarta Sans, `#0B2E22` / `#0F7A4F` / `#B7F36B`) | **Implemented** | Reusable UI kit, responsive public & role dashboards |
 | 4 Role Portals (Customer, Collector, Recycler, Admin) | **Implemented** | Distinct sidebars, protected routes, server-enforced RBAC |
 | Booking without Mandatory Estimated Weight | **Implemented** | Actual weight recorded later by collector/recycler |
-| PostgreSQL / Supabase 20-Table Schema + RLS Policies | **Implemented** | `database/migrations/001_initial_schema.sql` & `002_rls_policies.sql` |
+| PostgreSQL / Supabase 20-Table Schema + RLS Policies | **Implemented** | `database/migrations/001_initial_schema.sql`, `database/policies/002_rls_policies.sql` (`003_rls_transaction_context.sql` prepared, pending approval/apply) |
 | Smart Request Validation Engine (9 checks) | **Implemented** | Duplicate requests, dHash duplicate images, area/coord checks |
 | AI-Assisted Image Mismatch Detection | **Partially Implemented** | Perceptual hash + heuristic fallback (`needs_review` on uncertainty); heavy local ML model optional |
 | Rule-Based Smart Collector Assignment + Reassignment | **Implemented** | Haversine distance, workload, capacity, city, priority |
@@ -56,7 +56,7 @@ EcoTrace manages the complete chain of custody (no repair services):
 ecotrace/
   frontend/       # React + TypeScript + Vite SPA
   backend/        # FastAPI API, services, worker & pytest suite
-  database/       # 001_initial_schema.sql, 002_rls_policies.sql, seed.sql
+  database/       # 001_initial_schema.sql, 002_rls_policies.sql, 003_rls_transaction_context.sql, seed.sql
   docs/           # Architecture, security, API, setup, deployment & testing guides
   .env.example    # Placeholder environment variables only
   render.yaml     # Free-tier Render backend deployment blueprint
@@ -116,3 +116,36 @@ python tests/load_test_100_pickups.py --email cust@test.dev --password YourPassw
 - `GEMINI_API_KEY` stays strictly in backend environment variables—never in React or network requests.
 - Gemini cannot mutate database records, verify OTPs, assign collectors, or verify certificates.
 - Image/certificate uploads validate MIME type, file size, and magic bytes.
+
+---
+
+## Production Architecture & Deployment
+
+```
+GitHub (Santhiya101329/EcoTrace, branch: main)
+  ├── Vercel Hobby (frontend/)   → React + Vite SPA + SPA rewrites (frontend/vercel.json)
+  └── Render Free  (backend/)    → FastAPI + SQLAlchemy (render.yaml, /api/health)
+                                      ↓
+                        Supabase (PostgreSQL + Auth + Private Bucket `ecotrace-uploads`)
+```
+
+Full step-by-step free-tier deployment instructions are in [docs/deployment-guide.md](docs/deployment-guide.md).
+
+### Required Environment Variable Names (No Secrets)
+
+- **Backend (Render — `backend/`):**
+  - `APP_ENV`, `PYTHON_VERSION`, `DATABASE_URL`, `JWT_SECRET_KEY`, `CORS_ORIGINS`
+  - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `SUPABASE_STORAGE_BUCKET`
+  - `ENFORCE_DB_RLS` *(keep `false` until `003_rls_transaction_context.sql` is applied on Supabase)*
+  - Optional AI: `GEMINI_API_KEY`, `GEMINI_MODEL`
+- **Frontend (Vercel — `frontend/`):**
+  - `VITE_API_BASE_URL` *(Render backend URL + `/api`)*
+  - `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_APP_ENV`
+  - **Never** expose `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`, `JWT_SECRET_KEY`, `DATABASE_URL`, or `GEMINI_API_KEY` in Vercel or frontend code.
+
+### Known Limitations
+
+- **Live Cloud URLs Pending:** Vercel & Render deployments require provider dashboard authentication and have not yet been published (do not treat preview/local URLs as live production endpoints).
+- **Render Free Tier Cold Starts:** Free Web Services sleep after ~15 minutes of inactivity (~30–60s cold start); queued validation/assignment jobs persist in PostgreSQL `background_jobs` and drain automatically at startup.
+- **Database RLS Role Context:** Currently the backend connects as `postgres` with `ENFORCE_DB_RLS=false` (application-layer JWT + RBAC checks enforce isolation). Apply `database/migrations/003_rls_transaction_context.sql` before setting `ENFORCE_DB_RLS=true`.
+- **Optional AI:** `GEMINI_API_KEY` is optional; when absent or quota-exhausted, the chatbot falls back gracefully without affecting core pickup workflows.
