@@ -1,4 +1,13 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string) || '/api';
+function resolveApiBase(): string {
+  const raw = ((import.meta.env.VITE_API_BASE_URL as string) || '').trim().replace(/\/+$/, '');
+  if (!raw) return '/api';
+  if (/^https?:\/\//i.test(raw) && !raw.endsWith('/api')) {
+    return `${raw}/api`;
+  }
+  return raw;
+}
+
+const API_BASE = resolveApiBase();
 
 export class ApiError extends Error {
   status: number;

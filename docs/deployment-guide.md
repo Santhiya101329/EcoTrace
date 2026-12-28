@@ -10,6 +10,7 @@
    - Open **SQL Editor → New Query**.
    - Run `database/migrations/001_initial_schema.sql`.
    - Run `database/policies/002_rls_policies.sql`.
+   - *(Recommended security hardening — review before running)* Run `database/migrations/003_rls_transaction_context.sql`, then set `ENFORCE_DB_RLS=true` in Render Environment so FastAPI executes queries under the restricted `ecotrace_app` (`NOBYPASSRLS`) role with transaction-local identity.
 3. **Create Storage Bucket:**
    - Open **Storage → New bucket** → Name: `ecotrace-uploads`.
    - Keep private or configure authenticated upload/read policies matching your needs.

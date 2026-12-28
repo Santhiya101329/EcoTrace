@@ -2,8 +2,9 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import (
@@ -26,11 +27,17 @@ from app.core.config import settings
 from app.core.database import SessionLocal, init_db
 from app.services.job_queue import drain_queue
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
 logger = logging.getLogger("ecotrace.api")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if settings.app_env.lower() == "production" and settings.jwt_secret_key.startswith("dev-only-"):
+        logger.critical("SECURITY WARNING: Default development JWT_SECRET_KEY is active in production mode!")
     init_db()
     Path(settings.local_upload_dir).mkdir(parents=True, exist_ok=True)
     # Free-tier resilience: resume any jobs left queued while the service was asleep
@@ -81,6 +88,14 @@ def create_app() -> FastAPI:
     app.include_router(bulk.router, prefix=prefix)
     app.include_router(impact.router, prefix=prefix)
     app.include_router(ai.router, prefix=prefix)
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(_request: Request, exc: Exception):
+        logger.exception("Unhandled server exception: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "An unexpected internal server error occurred."},
+        )
 
     @app.get("/")
     def root():

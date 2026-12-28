@@ -4,7 +4,7 @@ import { AlertCircle, CheckCircle2, Eye, ShieldCheck } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
-import { useAuth } from '../../hooks/useAuth';
+import { IS_PREVIEW_ALLOWED, useAuth } from '../../hooks/useAuth';
 import type { UserRole } from '../../types';
 
 export function LoginPage() {
@@ -140,29 +140,31 @@ export function LoginPage() {
       </Card>
 
       <div className="lg:col-span-6 space-y-5">
-        <Card className="bg-eco-dark text-white border-eco-dark space-y-4">
-          <div className="inline-flex items-center gap-2 text-eco-lime text-xs font-bold uppercase tracking-wider">
-            <Eye className="w-4 h-4" />
-            Portfolio Preview Mode (Sample Data)
-          </div>
-          <h2 className="text-xl font-bold">Inspect each role dashboard offline</h2>
-          <p className="text-sm text-white/75 leading-relaxed">
-            Want to explore all 4 role dashboards before connecting Supabase or starting FastAPI?
-            Preview mode uses clearly labeled sample data and never pretends to write to a live database.
-          </p>
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            {(['customer', 'collector', 'recycler', 'admin'] as UserRole[]).map((role) => (
-              <Button
-                key={role}
-                variant={role === 'customer' ? 'lime' : 'ghost'}
-                className={role === 'customer' ? '' : 'border border-white/25 text-white hover:bg-white/10'}
-                onClick={() => openPreview(role)}
-              >
-                <span className="capitalize">{role}</span>
-              </Button>
-            ))}
-          </div>
-        </Card>
+        {IS_PREVIEW_ALLOWED && (
+          <Card className="bg-eco-dark text-white border-eco-dark space-y-4">
+            <div className="inline-flex items-center gap-2 text-eco-lime text-xs font-bold uppercase tracking-wider">
+              <Eye className="w-4 h-4" />
+              Portfolio Preview Mode (Sample Data)
+            </div>
+            <h2 className="text-xl font-bold">Inspect each role dashboard offline</h2>
+            <p className="text-sm text-white/75 leading-relaxed">
+              Want to explore all 4 role dashboards before connecting Supabase or starting FastAPI?
+              Preview mode uses clearly labeled sample data and never pretends to write to a live database.
+            </p>
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              {(['customer', 'collector', 'recycler', 'admin'] as UserRole[]).map((role) => (
+                <Button
+                  key={role}
+                  variant={role === 'customer' ? 'lime' : 'ghost'}
+                  className={role === 'customer' ? '' : 'border border-white/25 text-white hover:bg-white/10'}
+                  onClick={() => openPreview(role)}
+                >
+                  <span className="capitalize">{role}</span>
+                </Button>
+              ))}
+            </div>
+          </Card>
+        )}
 
         <Card padding="compact" className="flex items-start gap-3">
           <ShieldCheck className="w-5 h-5 text-eco-primary shrink-0 mt-0.5" />

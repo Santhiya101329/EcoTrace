@@ -63,6 +63,9 @@ const PREVIEW_USERS: Record<UserRole, UserProfile> = {
   },
 };
 
+export const IS_PREVIEW_ALLOWED =
+  !import.meta.env.PROD && import.meta.env.VITE_APP_ENV !== 'production';
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
@@ -90,7 +93,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const previewRole = sessionStorage.getItem('ecotrace_preview_role') as UserRole | null;
-    if (previewRole && PREVIEW_USERS[previewRole] && !getStoredToken()) {
+    if (!IS_PREVIEW_ALLOWED && previewRole) {
+      sessionStorage.removeItem('ecotrace_preview_role');
+    } else if (IS_PREVIEW_ALLOWED && previewRole && PREVIEW_USERS[previewRole] && !getStoredToken()) {
       setUser(PREVIEW_USERS[previewRole]);
       setIsPreviewMode(true);
       setLoading(false);
@@ -222,6 +227,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const enterPreviewMode = (role: UserRole) => {
+    if (!IS_PREVIEW_ALLOWED) return;
     setStoredToken(null);
     sessionStorage.setItem('ecotrace_preview_role', role);
     setUser(PREVIEW_USERS[role]);

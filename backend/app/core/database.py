@@ -49,6 +49,7 @@ def get_db():
     try:
         yield db
     finally:
+        db.info.clear()
         db.close()
 
 

@@ -53,9 +53,12 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: float = 2.0
     enable_embedded_worker: bool = False
 
+    # Database RLS transaction context (enable after running 003_rls_transaction_context.sql)
+    enforce_db_rls: bool = False
+
     @property
     def cors_origin_list(self) -> List[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
 
     @property
     def supported_cities_list(self) -> List[str]:

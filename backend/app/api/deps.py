@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.rls import apply_rls_context
 from app.core.security import decode_access_token
 from app.models.entities import User
 from app.repositories.audit_repo import record_audit_log
@@ -83,11 +84,15 @@ def get_current_user_optional(
                 db.refresh(user)
         if not user:
             user = _provision_supabase_customer(db, sub, payload)
-        return user if (user and user.is_active) else None
+        if not user or not user.is_active:
+            return None
+        apply_rls_context(db, str(user.id), user.role)
+        return user
 
     user = db.query(User).filter(User.id == sub).first()
     if not user or not user.is_active:
         return None
+    apply_rls_context(db, str(user.id), user.role)
     return user
 
 

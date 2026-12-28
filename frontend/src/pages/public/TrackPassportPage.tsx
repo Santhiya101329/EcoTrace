@@ -8,6 +8,7 @@ import { StatusBadge } from '../../components/ui/StatusBadge';
 import { JourneyTimeline, Timeline } from '../../components/ui/Timeline';
 import { QrCodeCard } from '../../components/qr/QrCodeCard';
 import { ErrorState, LoadingSpinner } from '../../components/ui/States';
+import { IS_PREVIEW_ALLOWED } from '../../hooks/useAuth';
 import { apiRequest } from '../../services/api';
 import { SAMPLE_PASSPORT } from '../../services/samplePreviewData';
 import type { PublicPassport } from '../../types';
@@ -77,18 +78,20 @@ export function TrackPassportPage() {
             <Search className="w-4 h-4" />
             Track passport
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => {
-              setQrInput(SAMPLE_PASSPORT.qr_id);
-              setPassport(SAMPLE_PASSPORT);
-              setIsSample(true);
-              setError(null);
-            }}
-          >
-            View sample passport
-          </Button>
+          {IS_PREVIEW_ALLOWED && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setQrInput(SAMPLE_PASSPORT.qr_id);
+                setPassport(SAMPLE_PASSPORT);
+                setIsSample(true);
+                setError(null);
+              }}
+            >
+              View sample passport
+            </Button>
+          )}
         </form>
       </Card>
 

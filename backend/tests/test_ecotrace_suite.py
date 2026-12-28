@@ -567,3 +567,47 @@ def test_pagination_admin_user_patch_and_customer_impact_isolation(client, db, s
     assert imp2["has_completed_pickups"] is False
     assert imp2["total_collected_items"] == 0
 
+
+def test_production_cors_rls_context_and_health_endpoints(client, db, monkeypatch):
+    from app.core.config import Settings
+    from app.core.rls import apply_rls_context
+    from app.core import rls as rls_mod
+
+    # 1. CORS normalization strips whitespace and trailing slashes
+    cfg = Settings(
+        cors_origins="https://ecotrace.vercel.app/, http://localhost:5173/ , ",
+        enforce_db_rls=False,
+    )
+    assert cfg.cors_origin_list == ["https://ecotrace.vercel.app", "http://localhost:5173"]
+
+    # 2. Health and OpenAPI endpoints work cleanly
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/docs").status_code == 200
+
+    # 3. On SQLite or when enforce_db_rls=False, apply_rls_context stores session metadata without Postgres SET LOCAL
+    assert apply_rls_context(db, "00000000-0000-0000-0000-000000000001", "customer") is False
+    assert db.info["rls_user_id"] == "00000000-0000-0000-0000-000000000001"
+    assert db.info["rls_role"] == "customer"
+
+    # 4. When enforce_db_rls=True and dialect is postgresql, parameterized SET LOCAL statements run
+    executed = []
+
+    class DummyDialect:
+        name = "postgresql"
+
+    class DummyConn:
+        dialect = DummyDialect()
+
+        def execute(self, stmt, params=None):
+            executed.append((str(stmt), params))
+
+    monkeypatch.setattr(rls_mod.settings, "enforce_db_rls", True)
+    dummy = DummyConn()
+    rls_mod._exec_local_rls(dummy, "11111111-1111-1111-1111-111111111111", "collector")
+    assert executed[0][0] == "SET LOCAL ROLE ecotrace_app"
+    assert "set_config('app.current_user_id', :uid, true)" in executed[1][0]
+    assert executed[1][1] == {"uid": "11111111-1111-1111-1111-111111111111"}
+    assert "set_config('app.current_user_role', :role, true)" in executed[2][0]
+    assert executed[2][1] == {"role": "collector"}
+
+

@@ -21,12 +21,18 @@
 4. **Customer-Specific Environmental Impact:**
    - Updated `backend/app/services/impact_service.py` & `backend/app/api/impact.py` (`GET /api/dashboard/impact`) so customers see strictly their own collected/processed items, verified actual weight, and documented CO2 estimates (and platform-wide totals for admins/public).
    - Updated `CustomerDashboard.tsx` to display an honest empty state when a customer has zero completed pickups.
-5. **Test & Build Results (Executed After Final Edits):**
-   - **Backend `pytest -v`:** **10 / 10 passed** (`46.23s`) in `backend/tests/test_ecotrace_suite.py`.
-   - **Frontend `tsc -b && vite build`:** **Passed** (`49.88s`), 0 secrets in bundle (`frontend/dist`).
-   - **Frontend `vitest run`:** **7 / 7 passed** (`1.43s`) in `frontend/src/__tests__/EcoTrace.test.tsx`.
-   - **Live FastAPI + Supabase DB + Private Storage E2E:** **Passed** (`LIVE_SUPABASE_E2E_ALL_PASSED:True`), covering `/api/health`, `/docs`, `/api/ai/health`, CORS, registration, image upload to private Supabase bucket, pickup creation, pagination, signed URL download, customer-isolated impact empty state, and redacted QR passport.
+5. **Production Hardening & Phase 4 RLS Context Preparation:**
+   - Normalized `VITE_API_BASE_URL` in `frontend/src/services/api.ts` and `CORS_ORIGINS` trailing slashes in `backend/app/core/config.py`.
+   - Disabled Sample Preview Mode (`IS_PREVIEW_ALLOWED`) in production builds (`frontend/src/hooks/useAuth.tsx`, `LoginPage.tsx`, `TrackPassportPage.tsx`) so production builds have zero demo/fake login buttons (verified tree-shaken out of `frontend/dist`).
+   - Added startup production JWT warning, structured logging, and global 500 JSON handler in `backend/app/main.py`; updated `render.yaml`.
+   - Prepared `database/migrations/003_rls_transaction_context.sql` (restricted `NOBYPASSRLS` role `ecotrace_app` + transaction-local `app.current_user_id`/`app.current_user_role` GUC support) and gated `backend/app/core/rls.py` (`ENFORCE_DB_RLS=false` until `003_rls_transaction_context.sql` is reviewed and applied on Supabase).
+6. **Test & Build Results (Executed After Latest Edits):**
+   - **Backend `pytest -v`:** **11 / 11 passed** (`15.46s`) in `backend/tests/test_ecotrace_suite.py`.
+   - **Frontend `tsc -b && vite build`:** **Passed** (`11.90s`), 0 secrets and 0 preview-mode strings in bundle (`frontend/dist`).
+   - **Frontend `vitest run`:** **7 / 7 passed** (`11.26s`) in `frontend/src/__tests__/EcoTrace.test.tsx`.
+   - **Live FastAPI + Supabase DB + Private Storage E2E:** **Passed** (`HEALTH:200`, `DOCS:200`, `CORS:http://localhost:5173`, `REG:201`, `PICKUP:201`, `PASSPORT:200`, `UPLOAD:200`, `SIGNED_OWNER:200`, `SIGNED_OTHER:403`, `FETCH:200`, `CLEANUP:OK`).
 
 ## Remaining Manual Setup / Approval
-1. **Optional Gemini Key:** Add a free-tier `GEMINI_API_KEY` (without paid billing) to `backend/.env` and Render Environment, plus `SUPABASE_JWT_SECRET` if enabling Supabase Google OAuth tokens directly.
-2. **GitHub + Render Free + Vercel Hobby Deployment:** Push the repo to your GitHub account, authorize Render Free Web Service (`render.yaml`) and Vercel Hobby (`frontend/vercel.json`), set environment variables (including `CORS_ORIGINS` and `VITE_API_BASE_URL`), and verify the live URLs.
+1. **Supabase Phase 4 RLS SQL Approval:** Review and run `database/migrations/003_rls_transaction_context.sql` in Supabase SQL Editor, then set `ENFORCE_DB_RLS=true` in Render Environment to switch FastAPI queries onto the restricted `ecotrace_app` (`NOBYPASSRLS`) role per transaction.
+2. **Optional Keys:** Add `SUPABASE_JWT_SECRET` (for Supabase OAuth JWT verification) and free-tier `GEMINI_API_KEY` (optional, backend-only) in Render Environment.
+3. **Render Free + Vercel Hobby Deployment:** Push to GitHub, connect Render Free Web Service (`render.yaml`) and Vercel Hobby (`frontend/vercel.json`), set `CORS_ORIGINS` and `VITE_API_BASE_URL` with the actual deployed URLs, and add the verified Vercel URL at the top of `README.md`.
