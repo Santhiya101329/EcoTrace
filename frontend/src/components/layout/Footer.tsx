@@ -19,7 +19,7 @@ export function Footer() {
           <div className="space-y-3 text-sm">
             <h3 className="font-bold text-eco-lime">Platform</h3>
             <ul className="space-y-2 text-white/80">
-              <li><a href="/#how-it-works" className="hover:text-white">How it works</a></li>
+              <li><Link to="/overview" className="hover:text-white">How it works</Link></li>
               <li><Link to="/track" className="hover:text-white">Track QR Passport</Link></li>
               <li><Link to="/for-business" className="hover:text-white">For business</Link></li>
               <li><Link to="/help" className="hover:text-white">Help & Safety</Link></li>

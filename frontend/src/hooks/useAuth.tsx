@@ -66,6 +66,24 @@ const PREVIEW_USERS: Record<UserRole, UserProfile> = {
 export const IS_PREVIEW_ALLOWED =
   !import.meta.env.PROD && import.meta.env.VITE_APP_ENV !== 'production';
 
+const VALID_USER_ROLES: ReadonlySet<UserRole> = new Set([
+  'customer',
+  'collector',
+  'recycler',
+  'admin',
+]);
+
+function isValidUserProfile(profile: unknown): profile is UserProfile {
+  if (!profile || typeof profile !== 'object') return false;
+  const candidate = profile as Partial<UserProfile>;
+  return (
+    typeof candidate.id === 'string' &&
+    candidate.id.length > 0 &&
+    typeof candidate.role === 'string' &&
+    VALID_USER_ROLES.has(candidate.role as UserRole)
+  );
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
@@ -82,13 +100,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     try {
       const profile = await apiRequest<UserProfile>('/me');
+      if (!isValidUserProfile(profile)) {
+        throw new ApiError('Verified user role is missing or invalid.', 401);
+      }
       setUser(profile);
       setIsPreviewMode(false);
       setError(null);
     } catch (err: any) {
-      setStoredToken(null);
+      const isAuthFailure = err instanceof ApiError && (err.status === 401 || err.status === 403);
+      if (isAuthFailure) {
+        setStoredToken(null);
+        sessionStorage.removeItem('ecotrace_preview_role');
+      }
       setUser(null);
-      if (fromSupabaseSession && isSupabaseConfigured && supabase && err instanceof ApiError && err.status === 401) {
+      if (fromSupabaseSession && isSupabaseConfigured && supabase && isAuthFailure) {
         await supabase.auth.signOut().catch(() => undefined);
         setError(err.message || 'Authentication token rejected by server.');
       }
@@ -165,6 +190,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setStoredToken(data.session.access_token);
           try {
             const profile = await apiRequest<UserProfile>('/me');
+            if (!isValidUserProfile(profile)) {
+              throw new ApiError('Verified user role is missing or invalid.', 401);
+            }
             setUser(profile);
             setIsPreviewMode(false);
             return profile;
@@ -189,9 +217,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         body: JSON.stringify({ email, password }),
       });
       setStoredToken(res.access_token);
-      setUser(res.user);
+      const verifiedProfile = await apiRequest<UserProfile>('/me');
+      if (!isValidUserProfile(verifiedProfile)) {
+        setStoredToken(null);
+        throw new ApiError('Verified user role is missing or invalid.', 401);
+      }
+      setUser(verifiedProfile);
       setIsPreviewMode(false);
-      return res.user;
+      return verifiedProfile;
     } catch (apiErr: any) {
       if (supabaseAuthError && supabaseAuthError.toLowerCase().includes('email not confirmed')) {
         throw new Error(supabaseAuthError);
@@ -220,6 +253,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setStoredToken(data.session.access_token);
           try {
             const profile = await apiRequest<UserProfile>('/me');
+            if (!isValidUserProfile(profile)) {
+              throw new ApiError('Verified user role is missing or invalid.', 401);
+            }
             setUser(profile);
             setIsPreviewMode(false);
             return profile;

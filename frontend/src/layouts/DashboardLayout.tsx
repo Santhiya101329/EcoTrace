@@ -109,7 +109,7 @@ export function DashboardLayout({ role }: { role: UserRole }) {
 
   const handleSignOut = async () => {
     await logout();
-    navigate('/');
+    navigate('/login', { replace: true });
   };
 
   return (

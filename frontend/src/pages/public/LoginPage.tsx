@@ -28,7 +28,7 @@ export function LoginPage() {
 
   // Redirect automatically after OAuth callback (PKCE/implicit) or active session restore
   useEffect(() => {
-    if (!authLoading && user) {
+    if (!authLoading && user && ['customer', 'collector', 'recycler', 'admin'].includes(user.role)) {
       navigate(`/${user.role}/dashboard`, { replace: true });
     }
   }, [authLoading, user, navigate]);
@@ -96,6 +96,14 @@ export function LoginPage() {
   };
 
   const displayedError = error || authError;
+
+  if (authLoading) {
+    return (
+      <div className="min-h-[60vh] flex items-center justify-center">
+        <span className="text-sm font-semibold text-eco-muted">Verifying session...</span>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">

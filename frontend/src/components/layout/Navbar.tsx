@@ -9,7 +9,7 @@ export function Navbar() {
   const { user, logout, isPreviewMode } = useAuth();
   const [open, setOpen] = useState(false);
   const location = useLocation();
-  const isHome = location.pathname === '/';
+  const isHome = location.pathname === '/overview';
 
   const dashPath = user ? `/${user.role}/dashboard` : '/login';
 
@@ -27,12 +27,12 @@ export function Navbar() {
         </Link>
 
         <nav className="hidden md:flex items-center gap-8 text-sm font-semibold" aria-label="Primary navigation">
-          <a
-            href="/#how-it-works"
+          <Link
+            to="/overview"
             className={isHome ? 'text-white/85 hover:text-eco-lime transition-colors' : 'text-eco-muted hover:text-eco-primary transition-colors'}
           >
             How it works
-          </a>
+          </Link>
           <Link
             to="/for-business"
             className={isHome ? 'text-white/85 hover:text-eco-lime transition-colors' : 'text-eco-muted hover:text-eco-primary transition-colors'}
@@ -99,9 +99,9 @@ export function Navbar() {
             isHome ? 'bg-eco-dark border-white/10 text-white' : 'bg-white border-eco-border text-eco-dark'
           }`}
         >
-          <a href="/#how-it-works" onClick={() => setOpen(false)} className="block py-2 font-semibold">
+          <Link to="/overview" onClick={() => setOpen(false)} className="block py-2 font-semibold">
             How it works
-          </a>
+          </Link>
           <Link to="/for-business" onClick={() => setOpen(false)} className="block py-2 font-semibold">
             For business
           </Link>

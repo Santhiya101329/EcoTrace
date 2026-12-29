@@ -4,6 +4,13 @@ import { useAuth } from '../hooks/useAuth';
 import { LoadingSpinner } from '../components/ui/States';
 import type { UserRole } from '../types';
 
+const VALID_ROLES: ReadonlySet<UserRole> = new Set([
+  'customer',
+  'collector',
+  'recycler',
+  'admin',
+]);
+
 export function ProtectedRoute({
   allowedRoles,
   children,
@@ -21,7 +28,7 @@ export function ProtectedRoute({
     );
   }
 
-  if (!user) {
+  if (!user || !VALID_ROLES.has(user.role)) {
     return <Navigate to="/login" replace />;
   }
 
