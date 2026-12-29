@@ -2,6 +2,10 @@
 
 Smart E-Waste Collection, Verification, and Tracking Platform built as an end-to-end full-stack portfolio project using free-tier-first open-source technologies.
 
+## Live Website
+
+[Open EcoTrace](https://eco-trace-alpha.vercel.app)
+
 > **Disclaimer:** This project separates clearly labeled **Sample Preview Data** from live PostgreSQL/SQLite records. No paid plans, paid SMS APIs, or paid queues are required to run locally.
 
 ---
@@ -37,7 +41,7 @@ EcoTrace manages the complete chain of custody (no repair services):
 | Bulk Pickup Route Grouping (2 km default) | **Implemented** | Category, slot, city, proximity clustering |
 | Environmental Impact Analytics (Recharts) | **Implemented** | CO2 estimate strictly labeled & uses verified actual weight only |
 | Gemini AI Chatbot + Browser Web Speech Voice Assistant | **Implemented** | Backend-only `GEMINI_API_KEY`, role-aware live read context, English + Tamil where supported, graceful fallback when key missing/exhausted |
-| Production Cloud Deployment | **Planned (Manual)** | Free-tier configs provided (`vercel.json`, `render.yaml`) — not published automatically |
+| Production Cloud Deployment | **Deployed (Auth Config In Progress)** | Frontend on Vercel, FastAPI on Render (`/api/health` 200), Supabase PostgreSQL & private Storage |
 
 ---
 
@@ -119,7 +123,13 @@ python tests/load_test_100_pickups.py --email cust@test.dev --password YourPassw
 
 ---
 
-## Production Architecture & Deployment
+## Technical Deployment Information
+
+- **Frontend (Vercel):** https://eco-trace-alpha.vercel.app
+- **Backend (Render):** https://ecotrace-api-0ldm.onrender.com
+- **API Health Check:** https://ecotrace-api-0ldm.onrender.com/api/health
+- **API Documentation (Swagger):** https://ecotrace-api-0ldm.onrender.com/docs
+- **Database & Private Storage:** Supabase PostgreSQL (`ecotrace-uploads` private bucket)
 
 ```
 GitHub (Santhiya101329/EcoTrace, branch: main)
@@ -145,7 +155,7 @@ Full step-by-step free-tier deployment instructions are in [docs/deployment-guid
 
 ### Known Limitations
 
-- **Live Cloud URLs Pending:** Vercel & Render deployments require provider dashboard authentication and have not yet been published (do not treat preview/local URLs as live production endpoints).
 - **Render Free Tier Cold Starts:** Free Web Services sleep after ~15 minutes of inactivity (~30–60s cold start); queued validation/assignment jobs persist in PostgreSQL `background_jobs` and drain automatically at startup.
 - **Database RLS Role Context:** Currently the backend connects as `postgres` with `ENFORCE_DB_RLS=false` (application-layer JWT + RBAC checks enforce isolation). Apply `database/migrations/003_rls_transaction_context.sql` before setting `ENFORCE_DB_RLS=true`.
+- **Google OAuth Provider:** Requires enabling the Google provider in Supabase Authentication with Google Cloud OAuth Web Client credentials and adding `https://eco-trace-alpha.vercel.app` to Supabase Site URL & Redirect URLs.
 - **Optional AI:** `GEMINI_API_KEY` is optional; when absent or quota-exhausted, the chatbot falls back gracefully without affecting core pickup workflows.

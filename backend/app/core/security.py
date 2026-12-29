@@ -1,6 +1,7 @@
 
 """Password hashing, JWT issuance/verification (local HS256 & Supabase JWT)."""
 
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -11,17 +12,23 @@ from passlib.context import CryptContext
 
 from app.core.config import settings
 
+logger = logging.getLogger("ecotrace.security")
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 _jwks_cache: Dict[str, Any] = {"url": "", "expires_at": 0.0, "keys": []}
 
 
-def _get_supabase_jwks_keys() -> List[Dict[str, Any]]:
+def _get_supabase_jwks_keys(force_refresh: bool = False) -> List[Dict[str, Any]]:
     base_url = (settings.supabase_url or "").strip().rstrip("/")
     if not base_url or "YOUR_PROJECT_REF" in base_url:
         return []
     jwks_url = f"{base_url}/auth/v1/.well-known/jwks.json"
     now = time.monotonic()
-    if _jwks_cache["url"] == jwks_url and _jwks_cache["expires_at"] > now and _jwks_cache["keys"]:
+    if (
+        not force_refresh
+        and _jwks_cache["url"] == jwks_url
+        and _jwks_cache["expires_at"] > now
+        and _jwks_cache["keys"]
+    ):
         return _jwks_cache["keys"]
     response = httpx.get(jwks_url, timeout=5.0)
     response.raise_for_status()
@@ -95,17 +102,20 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         except JWTError:
             pass
 
-    # 3. Verify Supabase ES256 tokens using cached public JWKS
+    # 3. Verify Supabase ES256 tokens using cached public JWKS (refresh once on unseen kid)
     try:
         header = jwt.get_unverified_header(token)
 
         if header.get("alg") != "ES256" or not header.get("kid"):
+            logger.warning("Token verification failed: unsupported alg=%s", header.get("alg"))
+            return None
+
+        base_url = (settings.supabase_url or "").strip().rstrip("/")
+        if not base_url or "YOUR_PROJECT_REF" in base_url:
+            logger.warning("Supabase ES256 token rejected because SUPABASE_URL is not configured.")
             return None
 
         keys = _get_supabase_jwks_keys()
-        if not keys:
-            return None
-
         signing_key = next(
             (
                 key for key in keys
@@ -117,6 +127,19 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         )
 
         if not signing_key:
+            keys = _get_supabase_jwks_keys(force_refresh=True)
+            signing_key = next(
+                (
+                    key for key in keys
+                    if key.get("kid") == header["kid"]
+                    and key.get("kty") == "EC"
+                    and key.get("alg") == "ES256"
+                ),
+                None,
+            )
+
+        if not signing_key:
+            logger.warning("Supabase JWKS signing key not found for token kid.")
             return None
 
         public_key = jwk.construct(signing_key, algorithm="ES256")
@@ -126,11 +149,12 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
             public_key,
             algorithms=["ES256"],
             audience="authenticated",
-            issuer=settings.supabase_url.rstrip("/") + "/auth/v1",
+            issuer=base_url + "/auth/v1",
         )
 
         payload["_provider"] = "supabase"
         return payload
 
-    except (JWTError, httpx.HTTPError, ValueError, KeyError, TypeError):
+    except (JWTError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Supabase ES256 token verification failed (%s).", type(exc).__name__)
         return None

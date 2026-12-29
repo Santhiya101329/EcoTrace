@@ -19,6 +19,7 @@ import { BookPickupPage } from '../pages/customer/BookPickupPage';
 import { AiChatbot } from '../components/chatbot/AiChatbot';
 import { TrackPassportPage } from '../pages/public/TrackPassportPage';
 import { RegisterPage } from '../pages/public/RegisterPage';
+import { LoginPage } from '../pages/public/LoginPage';
 import { Pagination } from '../components/ui/Pagination';
 
 describe('EcoTrace Design System & Core UI', () => {
@@ -117,5 +118,16 @@ describe('EcoTrace Design System & Core UI', () => {
     expect(nextBtn).toBeEnabled();
     await user.click(nextBtn);
     expect(onPageChange).toHaveBeenCalledWith(2);
+  });
+
+  it('surfaces OAuth callback error descriptions cleanly on LoginPage', () => {
+    render(
+      <MemoryRouter initialEntries={['/login?error=access_denied&error_description=Unsupported+provider']}>
+        <AuthProvider>
+          <LoginPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(/Unsupported provider/i);
   });
 });

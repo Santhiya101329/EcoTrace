@@ -1,5 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiRequest, getStoredToken, setStoredToken } from '../services/api';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { ApiError, apiRequest, getStoredToken, setStoredToken } from '../services/api';
 import { isSupabaseConfigured, supabase } from '../services/supabase';
 import type { UserProfile, UserRole } from '../types';
 
@@ -71,8 +71,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [isPreviewMode, setIsPreviewMode] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const manualAuthInFlightRef = useRef(false);
 
-  const refreshProfile = useCallback(async () => {
+  const refreshProfile = useCallback(async (fromSupabaseSession = false) => {
     const token = getStoredToken();
     if (!token) {
       setUser(null);
@@ -83,9 +84,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const profile = await apiRequest<UserProfile>('/me');
       setUser(profile);
       setIsPreviewMode(false);
-    } catch {
+      setError(null);
+    } catch (err: any) {
       setStoredToken(null);
       setUser(null);
+      if (fromSupabaseSession && isSupabaseConfigured && supabase && err instanceof ApiError && err.status === 401) {
+        await supabase.auth.signOut().catch(() => undefined);
+        setError(err.message || 'Authentication token rejected by server.');
+      }
     } finally {
       setLoading(false);
     }
@@ -102,82 +108,131 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    if (isSupabaseConfigured && supabase) {
-      supabase.auth.getSession().then(({ data }) => {
-        if (data.session?.access_token) {
-          setStoredToken(data.session.access_token);
-        }
-        refreshProfile();
-      });
-      const { data: sub } = supabase.auth.onAuthStateChange((_evt, session) => {
-        if (session?.access_token) {
-          setStoredToken(session.access_token);
-          refreshProfile();
-        }
-      });
-      return () => sub.subscription.unsubscribe();
-    }
-
-    refreshProfile();
-
     const onUnauthorized = () => {
       setUser(null);
       setIsPreviewMode(false);
       setError('Your session expired. Please sign in again.');
     };
     window.addEventListener('ecotrace:unauthorized', onUnauthorized);
-    return () => window.removeEventListener('ecotrace:unauthorized', onUnauthorized);
+
+    let unsubscribe: (() => void) | undefined;
+    if (isSupabaseConfigured && supabase) {
+      supabase.auth.getSession().then(({ data }) => {
+        if (data.session?.access_token) {
+          setStoredToken(data.session.access_token);
+          refreshProfile(true);
+        } else {
+          refreshProfile(false);
+        }
+      });
+      const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+        if (event === 'SIGNED_OUT') {
+          setStoredToken(null);
+          setUser(null);
+          setIsPreviewMode(false);
+          setLoading(false);
+          return;
+        }
+        if (session?.access_token) {
+          setStoredToken(session.access_token);
+          if (event === 'TOKEN_REFRESHED' || manualAuthInFlightRef.current) {
+            return;
+          }
+          refreshProfile(true);
+        }
+      });
+      unsubscribe = () => sub.subscription.unsubscribe();
+    } else {
+      refreshProfile(false);
+    }
+
+    return () => {
+      window.removeEventListener('ecotrace:unauthorized', onUnauthorized);
+      unsubscribe?.();
+    };
   }, [refreshProfile]);
 
   const login = async (email: string, password: string): Promise<UserProfile> => {
     setError(null);
     sessionStorage.removeItem('ecotrace_preview_role');
+    let supabaseAuthError: string | null = null;
+
     if (isSupabaseConfigured && supabase) {
-      const { data, error: sbError } = await supabase.auth.signInWithPassword({ email, password });
-      if (!sbError && data.session?.access_token) {
-        setStoredToken(data.session.access_token);
-        const profile = await apiRequest<UserProfile>('/me');
-        setUser(profile);
-        setIsPreviewMode(false);
-        return profile;
-      }
-      // Fall through to FastAPI local auth only if Supabase isn't holding this user
-      if (sbError) {
-        throw new Error(sbError.message);
+      manualAuthInFlightRef.current = true;
+      try {
+        const { data, error: sbError } = await supabase.auth.signInWithPassword({ email, password });
+        if (!sbError && data.session?.access_token) {
+          setStoredToken(data.session.access_token);
+          try {
+            const profile = await apiRequest<UserProfile>('/me');
+            setUser(profile);
+            setIsPreviewMode(false);
+            return profile;
+          } catch (meErr: any) {
+            setStoredToken(null);
+            await supabase.auth.signOut().catch(() => undefined);
+            throw meErr;
+          }
+        }
+        if (sbError) {
+          supabaseAuthError = sbError.message;
+        }
+      } finally {
+        manualAuthInFlightRef.current = false;
       }
     }
-    const res = await apiRequest<{ access_token: string; user: UserProfile }>('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password }),
-    });
-    setStoredToken(res.access_token);
-    setUser(res.user);
-    setIsPreviewMode(false);
-    return res.user;
+
+    // Fall through to FastAPI local auth (supports Collector, Admin, Recycler, and DB-only accounts)
+    try {
+      const res = await apiRequest<{ access_token: string; user: UserProfile }>('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      });
+      setStoredToken(res.access_token);
+      setUser(res.user);
+      setIsPreviewMode(false);
+      return res.user;
+    } catch (apiErr: any) {
+      if (supabaseAuthError && supabaseAuthError.toLowerCase().includes('email not confirmed')) {
+        throw new Error(supabaseAuthError);
+      }
+      throw apiErr;
+    }
   };
 
   const register = async (payload: Record<string, unknown>): Promise<UserProfile> => {
     setError(null);
     sessionStorage.removeItem('ecotrace_preview_role');
     if (isSupabaseConfigured && supabase && payload.requested_role === 'customer') {
-      const { data, error: sbError } = await supabase.auth.signUp({
-        email: String(payload.email || ''),
-        password: String(payload.password || ''),
-        options: {
-          data: { full_name: String(payload.full_name || '') },
-        },
-      });
-      if (sbError) {
-        throw new Error(sbError.message);
+      manualAuthInFlightRef.current = true;
+      try {
+        const { data, error: sbError } = await supabase.auth.signUp({
+          email: String(payload.email || ''),
+          password: String(payload.password || ''),
+          options: {
+            data: { full_name: String(payload.full_name || '') },
+          },
+        });
+        if (sbError) {
+          throw new Error(sbError.message);
+        }
+        if (data.session?.access_token) {
+          setStoredToken(data.session.access_token);
+          try {
+            const profile = await apiRequest<UserProfile>('/me');
+            setUser(profile);
+            setIsPreviewMode(false);
+            return profile;
+          } catch (meErr: any) {
+            setStoredToken(null);
+            await supabase.auth.signOut().catch(() => undefined);
+            throw meErr;
+          }
+        }
+        throw new Error('Registration successful! Please check your email to verify your account before signing in.');
+      } finally {
+        manualAuthInFlightRef.current = false;
       }
-      if (data.session?.access_token) {
-        setStoredToken(data.session.access_token);
-        const profile = await apiRequest<UserProfile>('/me');
-        setUser(profile);
-        setIsPreviewMode(false);
-        return profile;
-      }
-      throw new Error('Registration successful! Please check your email to verify your account before signing in.');
     }
     const res = await apiRequest<{ access_token: string; user: UserProfile }>('/auth/register', {
       method: 'POST',

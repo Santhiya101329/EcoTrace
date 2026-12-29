@@ -36,8 +36,13 @@ logger = logging.getLogger("ecotrace.api")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if settings.app_env.lower() == "production" and settings.jwt_secret_key.startswith("dev-only-"):
-        logger.critical("SECURITY WARNING: Default development JWT_SECRET_KEY is active in production mode!")
+    if settings.app_env.lower() == "production":
+        if settings.jwt_secret_key.startswith("dev-only-"):
+            logger.critical("SECURITY WARNING: Default development JWT_SECRET_KEY is active in production mode!")
+        if not (settings.supabase_url or "").strip():
+            logger.warning("CONFIGURATION WARNING: SUPABASE_URL is empty; Supabase Auth/Storage will fail.")
+        if not (settings.supabase_service_role_key or "").strip():
+            logger.warning("CONFIGURATION WARNING: SUPABASE_SERVICE_ROLE_KEY is empty; private Storage uploads will fail.")
     init_db()
     Path(settings.local_upload_dir).mkdir(parents=True, exist_ok=True)
     # Free-tier resilience: resume any jobs left queued while the service was asleep

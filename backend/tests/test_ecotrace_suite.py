@@ -621,5 +621,31 @@ def test_production_cors_rls_context_and_health_endpoints(client, db, monkeypatc
     prod_app = main_mod.create_app()
     assert not any(getattr(r, "path", None) == "/uploads" for r in prod_app.routes)
 
+    # 6. JWKS cache supports force_refresh on key rotation without failing
+    sec_mod._jwks_cache.update({"url": "", "expires_at": 0.0, "keys": []})
+    calls = []
+
+    class DummyResp:
+        def __init__(self, keys):
+            self._keys = keys
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"keys": self._keys}
+
+    def fake_get(url, timeout=5.0):
+        calls.append(url)
+        return DummyResp([{"kid": f"kid-{len(calls)}", "kty": "EC", "alg": "ES256"}])
+
+    monkeypatch.setattr(sec_mod.settings, "supabase_url", "https://example.supabase.co")
+    monkeypatch.setattr(sec_mod.httpx, "get", fake_get)
+    assert sec_mod._get_supabase_jwks_keys()[0]["kid"] == "kid-1"
+    assert sec_mod._get_supabase_jwks_keys()[0]["kid"] == "kid-1"  # cached
+    assert len(calls) == 1
+    assert sec_mod._get_supabase_jwks_keys(force_refresh=True)[0]["kid"] == "kid-2"
+    assert len(calls) == 2
+
 
 

@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, Eye, ShieldCheck } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -8,13 +8,45 @@ import { IS_PREVIEW_ALLOWED, useAuth } from '../../hooks/useAuth';
 import type { UserRole } from '../../types';
 
 export function LoginPage() {
-  const { login, signInWithGoogle, resetPassword, enterPreviewMode, error: authError } = useAuth();
+  const {
+    user,
+    loading: authLoading,
+    login,
+    signInWithGoogle,
+    resetPassword,
+    enterPreviewMode,
+    error: authError,
+  } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [resetMsg, setResetMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
+
+  // Redirect automatically after OAuth callback (PKCE/implicit) or active session restore
+  useEffect(() => {
+    if (!authLoading && user) {
+      navigate(`/${user.role}/dashboard`, { replace: true });
+    }
+  }, [authLoading, user, navigate]);
+
+  // Surface OAuth provider errors returned in URL query/hash cleanly
+  useEffect(() => {
+    const searchParams = new URLSearchParams(location.search);
+    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const errDesc =
+      searchParams.get('error_description') ||
+      hashParams.get('error_description') ||
+      searchParams.get('error') ||
+      hashParams.get('error');
+    if (errDesc) {
+      setError(`Sign-in could not be completed: ${errDesc.replace(/\+/g, ' ')}`);
+      window.history.replaceState({}, document.title, '/login');
+    }
+  }, [location.search, location.hash]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -34,10 +66,12 @@ export function LoginPage() {
   const handleGoogle = async () => {
     setError(null);
     setResetMsg(null);
+    setGoogleLoading(true);
     try {
       await signInWithGoogle();
     } catch (err: any) {
       setError(err?.message || 'Google OAuth failed.');
+      setGoogleLoading(false);
     }
   };
 
@@ -87,7 +121,7 @@ export function LoginPage() {
           </div>
         )}
 
-        <Button variant="outline" fullWidth onClick={handleGoogle} type="button">
+        <Button variant="outline" fullWidth onClick={handleGoogle} type="button" loading={googleLoading}>
           <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
             <path fill="#0F7A4F" d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z" />
           </svg>
