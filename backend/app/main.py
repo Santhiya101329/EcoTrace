@@ -43,6 +43,16 @@ async def lifespan(_app: FastAPI):
             logger.warning("CONFIGURATION WARNING: SUPABASE_URL is empty; Supabase Auth/Storage will fail.")
         if not (settings.supabase_service_role_key or "").strip():
             logger.warning("CONFIGURATION WARNING: SUPABASE_SERVICE_ROLE_KEY is empty; private Storage uploads will fail.")
+        bootstrap_len = len(auth.normalize_bootstrap_token(settings.admin_bootstrap_token))
+        if bootstrap_len == 0:
+            logger.info("ADMIN_BOOTSTRAP_TOKEN: unconfigured (POST /api/auth/bootstrap-admin disabled).")
+        elif bootstrap_len < 24:
+            logger.warning(
+                "CONFIGURATION WARNING: ADMIN_BOOTSTRAP_TOKEN length is %d (< 24); bootstrap endpoint remains disabled.",
+                bootstrap_len,
+            )
+        else:
+            logger.info("ADMIN_BOOTSTRAP_TOKEN: configured and enabled (length=%d).", bootstrap_len)
     init_db()
     try:
         from sqlalchemy import inspect

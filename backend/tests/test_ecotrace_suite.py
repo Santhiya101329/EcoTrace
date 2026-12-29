@@ -942,6 +942,51 @@ def test_admin_bootstrap_concurrency_and_complete_admin_dashboard_apis(client, d
     assert logs.json()["total_records"] >= 3
 
 
+def test_bootstrap_admin_403_causes_and_token_normalization(client, db, monkeypatch, caplog):
+    import logging
+    from app.core.config import settings
+    from app.core.rate_limit import rate_limiter
 
+    rate_limiter.reset()
+    caplog.set_level(logging.WARNING, logger="ecotrace.auth")
 
+    payload = {
+        "email": "norm_admin@test.dev",
+        "password": "AdminStrongPass123!",
+        "full_name": "Normalized Admin",
+        "city": "Coimbatore",
+    }
+
+    # 1. Server token too short (<24 chars) -> 403 disabled detail + safe length log
+    monkeypatch.setattr(settings, "admin_bootstrap_token", "short-12-chr")
+    r_short = client.post("/api/auth/bootstrap-admin", json=payload, headers={"X-Bootstrap-Token": "short-12-chr"})
+    assert r_short.status_code == 403
+    assert "not enabled" in r_short.json()["detail"].lower()
+
+    # 2. Missing X-Bootstrap-Token header -> 403 invalid/missing detail
+    raw_secret = "ecotrace-bootstrap-secret-token-2026-abcdef"
+    monkeypatch.setattr(settings, "admin_bootstrap_token", f'  "{raw_secret}"  ')
+    r_missing = client.post("/api/auth/bootstrap-admin", json=payload)
+    assert r_missing.status_code == 403
+    assert r_missing.json()["detail"] == "Invalid or missing bootstrap token."
+
+    # 3. Wrong token -> 403 mismatch (logs lengths only, never raw secret)
+    r_wrong = client.post(
+        "/api/auth/bootstrap-admin",
+        json=payload,
+        headers={"X-Bootstrap-Token": "totally-different-token-value-123456"},
+    )
+    assert r_wrong.status_code == 403
+    assert r_wrong.json()["detail"] == "Invalid or missing bootstrap token."
+    assert raw_secret not in caplog.text
+
+    # 4. Quote-wrapped / Bearer-prefixed header matches quote-wrapped env token -> 201 Created
+    r_ok = client.post(
+        "/api/auth/bootstrap-admin",
+        json=payload,
+        headers={"X-Bootstrap-Token": f"Bearer '{raw_secret}'"},
+    )
+    assert r_ok.status_code == 201
+    assert r_ok.json()["user"]["role"] == "admin"
+    assert r_ok.json()["user"]["email"] == "norm_admin@test.dev"
 

@@ -1,5 +1,6 @@
 """Authentication, profile, and notification endpoints."""
 import hmac
+import logging
 from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -22,6 +23,19 @@ from app.schemas.auth import (
 from app.services.admin_bootstrap import bootstrap_first_admin
 
 router = APIRouter(tags=["Auth & Profiles"])
+logger = logging.getLogger("ecotrace.auth")
+
+
+def normalize_bootstrap_token(raw: Optional[str]) -> str:
+    """Normalize a bootstrap token by trimming whitespace, outer quotes, and Bearer prefix."""
+    value = (raw or "").strip()
+    while len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        value = value[1:-1].strip()
+    if value.lower().startswith("bearer "):
+        value = value[7:].strip()
+        while len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1].strip()
+    return value
 
 
 def _serialize_user(user: User) -> UserResponse:
@@ -120,15 +134,33 @@ def bootstrap_admin_endpoint(
     backend environment variables, and permanently refused once any Admin exists.
     """
     client_ip = request.client.host if request.client else "unknown"
-    rate_limiter.check(f"bootstrap_admin:{client_ip}", max_requests=5, window_seconds=60)
+    rate_limiter.check(f"bootstrap_admin:{client_ip}", max_requests=10, window_seconds=60)
 
-    expected_token = (settings.admin_bootstrap_token or "").strip()
+    expected_token = normalize_bootstrap_token(settings.admin_bootstrap_token)
     if len(expected_token) < 24:
+        logger.warning(
+            "bootstrap-admin 403: server bootstrap token %s (length=%d, required>=24).",
+            "unconfigured" if len(expected_token) == 0 else "too_short",
+            len(expected_token),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="One-time Admin bootstrap is not enabled on this server.",
         )
-    if not x_bootstrap_token or not hmac.compare_digest(x_bootstrap_token.strip(), expected_token):
+
+    provided_token = normalize_bootstrap_token(x_bootstrap_token)
+    if not provided_token:
+        logger.warning("bootstrap-admin 403: X-Bootstrap-Token header missing or empty.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing bootstrap token.",
+        )
+    if not hmac.compare_digest(provided_token, expected_token):
+        logger.warning(
+            "bootstrap-admin 403: bootstrap token mismatch (expected_len=%d, provided_len=%d).",
+            len(expected_token),
+            len(provided_token),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or missing bootstrap token.",
