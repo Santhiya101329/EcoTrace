@@ -20,6 +20,7 @@ import { AiChatbot } from '../components/chatbot/AiChatbot';
 import { TrackPassportPage } from '../pages/public/TrackPassportPage';
 import { RegisterPage } from '../pages/public/RegisterPage';
 import { LoginPage } from '../pages/public/LoginPage';
+import { AdminDashboard } from '../pages/admin/AdminDashboard';
 import { Pagination } from '../components/ui/Pagination';
 
 describe('EcoTrace Design System & Core UI', () => {
@@ -94,6 +95,35 @@ describe('EcoTrace Design System & Core UI', () => {
     expect((langSelect as HTMLSelectElement).value).toBe('ta');
   });
 
+  it('allows free-text manual city entry (no fixed dropdown) on RegisterPage and BookPickupPage', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <MemoryRouter>
+        <AuthProvider>
+          <RegisterPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    const regCityInput = screen.getByLabelText(/^City/i) as HTMLInputElement;
+    expect(regCityInput.tagName).toBe('INPUT');
+    expect(regCityInput.placeholder).toMatch(/Enter your city/i);
+    await user.type(regCityInput, 'Tiruchirappalli');
+    expect(regCityInput.value).toBe('Tiruchirappalli');
+    unmount();
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <BookPickupPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    const bookCityInput = screen.getByLabelText(/^City/i) as HTMLInputElement;
+    expect(bookCityInput.tagName).toBe('INPUT');
+    await user.type(bookCityInput, 'Coimbatore');
+    expect(bookCityInput.value).toBe('Coimbatore');
+  });
+
   it('prevents public users from choosing Admin or Authorized Recycler on RegisterPage', () => {
     render(
       <MemoryRouter>
@@ -129,5 +159,19 @@ describe('EcoTrace Design System & Core UI', () => {
       </MemoryRouter>
     );
     expect(screen.getByRole('alert')).toHaveTextContent(/Unsupported provider/i);
+  });
+
+  it('renders AdminDashboard overview metric cards without crashing', () => {
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <AdminDashboard />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(screen.getByText(/Admin Dashboard/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total Customers/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total Collectors/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total Recyclers/i)).toBeInTheDocument();
   });
 });

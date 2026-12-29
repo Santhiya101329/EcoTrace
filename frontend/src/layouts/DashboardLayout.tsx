@@ -52,6 +52,7 @@ const ROLE_NAV: Record<UserRole, NavItem[]> = {
     { to: '/collector/history', label: 'Pickup history', icon: <History className="w-4 h-4" /> },
     { to: '/collector/complaints', label: 'Complaints', icon: <MessageSquareWarning className="w-4 h-4" /> },
     { to: '/collector/safety', label: 'Safety', icon: <ShieldAlert className="w-4 h-4" /> },
+    { to: '/collector/profile', label: 'Profile', icon: <UserCircle2 className="w-4 h-4" /> },
   ],
   recycler: [
     { to: '/recycler/dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },

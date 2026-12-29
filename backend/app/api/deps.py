@@ -27,6 +27,8 @@ def _provision_supabase_customer(db: Session, sub: str, payload: dict) -> Option
         or meta.get("name")
         or email.split("@")[0]
     ).strip()[:160]
+    city = (meta.get("city") or meta.get("service_city") or "").strip()[:100] or None
+    phone = (meta.get("phone") or "").strip()[:30] or None
 
     # NEVER trust any role stored in Supabase user_metadata supplied during signup.
     # New OAuth / email users always start as least-privilege 'customer'.
@@ -34,6 +36,8 @@ def _provision_supabase_customer(db: Session, sub: str, payload: dict) -> Option
         auth_user_id=sub,
         email=email,
         full_name=full_name or "EcoTrace User",
+        phone=phone,
+        city=city,
         role="customer",
         is_active=True,
         is_approved=True,

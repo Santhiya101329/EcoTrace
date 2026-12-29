@@ -12,7 +12,7 @@ import { LocationPickerMap } from '../../components/maps/LocationPickerMap';
 import { apiRequest } from '../../services/api';
 import { useAuth } from '../../hooks/useAuth';
 import { useGeolocation } from '../../hooks/useGeolocation';
-import { EWASTE_CATEGORIES, SUPPORTED_CITIES, TIME_SLOTS } from '../../utils/constants';
+import { EWASTE_CATEGORIES, TIME_SLOTS } from '../../utils/constants';
 
 // IMPORTANT: Intentionally NO estimated_weight field anywhere in this schema or form.
 const bookingSchema = z.object({
@@ -21,7 +21,7 @@ const bookingSchema = z.object({
   quantity: z.coerce.number().int().min(1, 'Minimum quantity is 1').max(500, 'Max 500 items per booking'),
   description: z.string().max(1000).optional(),
   address_line: z.string().min(6, 'Provide a complete pickup address'),
-  city: z.string().min(2, 'Select a city'),
+  city: z.string().trim().min(2, 'Enter your city (at least 2 characters)').max(100),
   postal_code: z.string().max(20).optional(),
   preferred_date: z.string().min(8, 'Select a preferred pickup date'),
   preferred_time_slot: z.string().min(3, 'Select a preferred time slot'),
@@ -42,7 +42,7 @@ interface ImageValidationInfo {
 }
 
 export function BookPickupPage() {
-  const { isPreviewMode } = useAuth();
+  const { user, isPreviewMode } = useAuth();
   const navigate = useNavigate();
   const geo = useGeolocation();
 
@@ -67,7 +67,7 @@ export function BookPickupPage() {
     defaultValues: {
       category: 'Laptop',
       quantity: 1,
-      city: 'Chennai',
+      city: user?.city || '',
       preferred_date: tomorrow,
       preferred_time_slot: TIME_SLOTS[0],
     },
@@ -304,10 +304,10 @@ export function BookPickupPage() {
                 {...register('address_line')}
               />
             </div>
-            <Select
+            <Input
               label="City"
               required
-              options={SUPPORTED_CITIES}
+              placeholder="Enter your city"
               error={errors.city?.message}
               {...register('city')}
             />

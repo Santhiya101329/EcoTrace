@@ -648,4 +648,300 @@ def test_production_cors_rls_context_and_health_endpoints(client, db, monkeypatc
     assert len(calls) == 2
 
 
+def test_first_admin_bootstrap_and_manual_city_entry(client, db, monkeypatch):
+    from app.core.config import settings
+    from app.core.security import hash_password
+    from app.models.entities import AuditLog, User
+
+    # Seed existing customer accounts (no admin exists yet)
+    existing_cust = User(
+        email="existing_cust@test.dev",
+        password_hash=hash_password("CustomerPass123!"),
+        full_name="Existing Customer",
+        role="customer",
+        is_active=True,
+        is_approved=True,
+    )
+    inactive_cust = User(
+        email="inactive@test.dev",
+        password_hash=hash_password("CustomerPass123!"),
+        full_name="Inactive User",
+        role="customer",
+        is_active=False,
+        is_approved=True,
+    )
+    db.add_all([existing_cust, inactive_cust])
+    db.commit()
+
+    # 1. Bootstrap endpoint disabled when token is unconfigured
+    monkeypatch.setattr(settings, "admin_bootstrap_token", "")
+    res_disabled = client.post(
+        "/api/auth/bootstrap-admin",
+        json={
+            "email": "firstadmin@test.dev",
+            "password": "AdminStrongPass123!",
+            "full_name": "First Admin",
+            "city": "Tiruchirappalli",
+        },
+        headers={"X-Bootstrap-Token": "some-invalid-token"},
+    )
+    assert res_disabled.status_code == 403
+
+    # 2. Configure valid token -> wrong token still rejected
+    bootstrap_tok = "ecotrace-one-time-bootstrap-token-987654321"
+    monkeypatch.setattr(settings, "admin_bootstrap_token", bootstrap_tok)
+    res_wrong = client.post(
+        "/api/auth/bootstrap-admin",
+        json={
+            "email": "firstadmin@test.dev",
+            "password": "AdminStrongPass123!",
+            "full_name": "First Admin",
+        },
+        headers={"X-Bootstrap-Token": "wrong-token-value"},
+    )
+    assert res_wrong.status_code == 403
+
+    # 3. Cannot convert existing Customer account
+    res_existing = client.post(
+        "/api/auth/bootstrap-admin",
+        json={
+            "email": "existing_cust@test.dev",
+            "password": "AdminStrongPass123!",
+            "full_name": "Attempt Overwrite",
+        },
+        headers={"X-Bootstrap-Token": bootstrap_tok},
+    )
+    assert res_existing.status_code == 409
+
+    # 4. Provision first Admin successfully with manual city + audit log recorded
+    res_ok = client.post(
+        "/api/auth/bootstrap-admin",
+        json={
+            "email": "firstadmin@test.dev",
+            "password": "AdminStrongPass123!",
+            "full_name": "First Admin",
+            "city": "  Tiruchirappalli  ",
+        },
+        headers={"X-Bootstrap-Token": bootstrap_tok},
+    )
+    assert res_ok.status_code == 201
+    assert res_ok.json()["user"]["role"] == "admin"
+    assert res_ok.json()["user"]["city"] == "Tiruchirappalli"
+
+    audit_entry = db.query(AuditLog).filter(AuditLog.action == "first_admin_bootstrapped").first()
+    assert audit_entry is not None
+    assert audit_entry.actor_role == "system"
+
+    # Existing customer stays customer
+    db.refresh(existing_cust)
+    assert existing_cust.role == "customer"
+
+    # 5. Repeated bootstrap attempt permanently refused once Admin exists
+    res_repeat = client.post(
+        "/api/auth/bootstrap-admin",
+        json={
+            "email": "secondadmin@test.dev",
+            "password": "AdminStrongPass123!",
+            "full_name": "Second Admin",
+        },
+        headers={"X-Bootstrap-Token": bootstrap_tok},
+    )
+    assert res_repeat.status_code == 409
+
+    # 6. Provisioned Admin logs in and accesses Admin endpoint; existing Customer is rejected (403)
+    adm_login = client.post(
+        "/api/auth/login",
+        json={"email": "firstadmin@test.dev", "password": "AdminStrongPass123!"},
+    )
+    assert adm_login.status_code == 200
+    adm_hdr = {"Authorization": f"Bearer {adm_login.json()['access_token']}"}
+    assert client.get("/api/admin/users", headers=adm_hdr).status_code == 200
+
+    cust_login = client.post(
+        "/api/auth/login",
+        json={"email": "existing_cust@test.dev", "password": "CustomerPass123!"},
+    )
+    assert cust_login.status_code == 200
+    cust_hdr = {"Authorization": f"Bearer {cust_login.json()['access_token']}"}
+    assert client.get("/api/admin/users", headers=cust_hdr).status_code == 403
+
+    # Incorrect password and inactive account rejections
+    assert (
+        client.post("/api/auth/login", json={"email": "existing_cust@test.dev", "password": "WrongPassword!"}).status_code
+        == 401
+    )
+    assert (
+        client.post("/api/auth/login", json={"email": "inactive@test.dev", "password": "CustomerPass123!"}).status_code
+        == 403
+    )
+
+    # 7. Free-text arbitrary city registration + profile update & persistence
+    reg_city = client.post(
+        "/api/auth/register",
+        json={
+            "email": "trichy_cust@test.dev",
+            "password": "CustomerPass123!",
+            "full_name": "Trichy User",
+            "requested_role": "customer",
+            "city": "  Tiruchirappalli  ",
+        },
+    )
+    assert reg_city.status_code == 201
+    assert reg_city.json()["user"]["city"] == "Tiruchirappalli"
+    trichy_hdr = {"Authorization": f"Bearer {reg_city.json()['access_token']}"}
+
+    upd = client.patch(
+        "/api/profiles/me",
+        json={"city": "  Nagercoil  "},
+        headers=trichy_hdr,
+    )
+    assert upd.status_code == 200
+    assert upd.json()["city"] == "Nagercoil"
+    assert client.get("/api/me", headers=trichy_hdr).json()["city"] == "Nagercoil"
+
+    # Invalid short city rejected
+    assert client.patch("/api/profiles/me", json={"city": "A"}, headers=trichy_hdr).status_code == 422
+
+
+def test_admin_bootstrap_concurrency_and_complete_admin_dashboard_apis(client, db, seeded_actors, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi import HTTPException
+    from tests.conftest import TestingSessionLocal
+    from app.services import admin_bootstrap as ab_mod
+    from app.models.entities import User
+
+    # 1. Remove seeded admin temporarily to test concurrent bootstrap race safety
+    db.query(User).filter(User.role == "admin").delete()
+    db.commit()
+
+    def attempt_bootstrap(idx: int):
+        local_db = TestingSessionLocal()
+        try:
+            u = ab_mod.bootstrap_first_admin(
+                local_db,
+                email=f"race_admin_{idx}@test.dev",
+                password="StrongRacePassword123!",
+                full_name=f"Race Admin {idx}",
+                city="Madurai",
+            )
+            return ("created", u.email)
+        except HTTPException as exc:
+            return ("rejected", exc.status_code)
+        finally:
+            local_db.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(attempt_bootstrap, range(4)))
+
+    created = [o for o in outcomes if o[0] == "created"]
+    rejected = [o for o in outcomes if o[0] == "rejected"]
+    assert len(created) == 1
+    assert len(rejected) == 3
+    assert all(code == 409 for _, code in rejected)
+    assert db.query(User).filter(User.role == "admin").count() == 1
+
+    # Postgres advisory lock executes when dialect is postgresql
+    lock_calls = []
+
+    class PgDialect:
+        name = "postgresql"
+
+    class DummyPgSession:
+        def get_bind(self):
+            class Bind:
+                dialect = PgDialect()
+
+            return Bind()
+
+        def execute(self, stmt, params=None):
+            lock_calls.append((str(stmt), params))
+
+    ab_mod._acquire_bootstrap_lock(DummyPgSession())
+    assert len(lock_calls) == 1 and "pg_advisory_xact_lock" in lock_calls[0][0]
+
+    # Log in as the race-winner admin and verify enhanced Admin Dashboard & Operations APIs
+    adm_login = client.post(
+        "/api/auth/login",
+        json={"email": created[0][1], "password": "StrongRacePassword123!"},
+    )
+    assert adm_login.status_code == 200
+    hdr_admin = {"Authorization": f"Bearer {adm_login.json()['access_token']}"}
+    hdr_cust = seeded_actors["headers"]["customer"]
+
+    # Create a pickup so dashboard, requests, history, assignment, and analytics have data
+    pk = client.post(
+        "/api/pickups",
+        json=_sample_pickup(seeded_actors["tomorrow"], item_name="AdminTestMonitor"),
+        headers=hdr_cust,
+    )
+    assert pk.status_code == 201
+    pickup_id = pk.json()["id"]
+
+    # Admin dashboard overview includes user, pickup, approval, weight, and activity metrics
+    dash = client.get("/api/admin/dashboard", headers=hdr_admin)
+    assert dash.status_code == 200
+    d = dash.json()
+    for field in (
+        "total_customers",
+        "total_collectors",
+        "total_recyclers",
+        "total_pickups",
+        "pending_requests",
+        "completed_pickups",
+        "pending_collector_approvals",
+        "pending_recycler_approvals",
+        "total_ewaste_collected_kg",
+        "recent_activity",
+    ):
+        assert field in d
+    assert d["total_customers"] >= 2
+    assert d["total_pickups"] >= 1
+
+    # User search & role filter
+    filtered = client.get("/api/admin/users?role=collector&search=Collector%20One&paginated=true", headers=hdr_admin)
+    assert filtered.status_code == 200
+    assert filtered.json()["total_records"] == 1
+
+    # Pickup search, customer enrichment, manual reassignment, and history
+    reqs = client.get("/api/admin/requests?search=AdminTestMonitor&paginated=true", headers=hdr_admin).json()
+    assert reqs["total_records"] == 1
+    assert reqs["items"][0]["customer_email"] == "cust1@test.dev"
+    col2_id = seeded_actors["collector2"].id
+    reasg = client.post(
+        f"/api/admin/pickups/{pickup_id}/assign",
+        json={"collector_id": col2_id, "reason": "Load balancing check"},
+        headers=hdr_admin,
+    )
+    assert reasg.status_code == 200
+    assert reasg.json()["collector_id"] == col2_id
+
+    hist = client.get(f"/api/admin/pickups/{pickup_id}/history", headers=hdr_admin)
+    assert hist.status_code == 200
+    assert len(hist.json()["history"]) >= 2
+
+    # Collector & Recycler reject/re-approve endpoints
+    col1_id = seeded_actors["collector1"].id
+    assert client.post(f"/api/admin/collectors/{col1_id}/reject", headers=hdr_admin).json()["is_approved"] is False
+    assert client.post(f"/api/admin/collectors/{col1_id}/approve", headers=hdr_admin).json()["is_approved"] is True
+
+    rec_id = seeded_actors["recycler_profile"].id
+    assert client.post(f"/api/admin/recyclers/{rec_id}/reject", headers=hdr_admin).json()["is_authorized"] is False
+    assert client.post(f"/api/admin/recyclers/{rec_id}/authorize", headers=hdr_admin).json()["is_authorized"] is True
+
+    # Analytics & enriched Audit Logs
+    analytics = client.get("/api/admin/analytics", headers=hdr_admin)
+    assert analytics.status_code == 200
+    an = analytics.json()
+    assert len(an["status_distribution"]) >= 1
+    assert len(an["role_distribution"]) >= 3
+    assert len(an["collector_activity"]) >= 2
+    assert len(an["recycler_activity"]) >= 1
+
+    logs = client.get("/api/admin/audit-logs?paginated=true", headers=hdr_admin)
+    assert logs.status_code == 200
+    assert logs.json()["total_records"] >= 3
+
+
+
+
 

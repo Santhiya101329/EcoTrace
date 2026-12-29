@@ -6,7 +6,6 @@ import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../hooks/useAuth';
-import { SUPPORTED_CITIES } from '../../utils/constants';
 
 export function RegisterPage() {
   const { register } = useAuth();
@@ -16,22 +15,46 @@ export function RegisterPage() {
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<'customer' | 'collector'>('customer');
-  const [city, setCity] = useState<string>(SUPPORTED_CITIES[0]);
+  const [city, setCity] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    const trimmedName = fullName.trim();
+    const trimmedEmail = email.trim();
+    const trimmedPhone = phone.trim();
+    const trimmedCity = city.trim();
+
+    if (trimmedName.length < 2) {
+      setError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setError('Please enter a valid email address.');
+      return;
+    }
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (trimmedCity.length < 2) {
+      setError('Please enter your city (at least 2 characters).');
+      return;
+    }
+
     setLoading(true);
     try {
       const user = await register({
-        full_name: fullName,
-        email,
-        phone: phone || undefined,
+        full_name: trimmedName,
+        email: trimmedEmail,
+        phone: trimmedPhone || undefined,
         password,
         requested_role: role,
-        service_city: city,
+        city: trimmedCity,
+        service_city: trimmedCity,
       });
       navigate(`/${user.role}/dashboard`);
     } catch (err: any) {
@@ -82,11 +105,12 @@ export function RegisterPage() {
                 { value: 'collector', label: 'Collector (Requires Admin Approval)' },
               ]}
             />
-            <Select
+            <Input
               label="City"
+              required
+              placeholder="Enter your city"
               value={city}
               onChange={(e) => setCity(e.target.value)}
-              options={SUPPORTED_CITIES}
             />
           </div>
 

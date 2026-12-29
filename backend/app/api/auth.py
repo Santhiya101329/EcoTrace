@@ -1,22 +1,47 @@
 """Authentication, profile, and notification endpoints."""
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+import hmac
+from typing import Optional
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.rate_limit import rate_limiter
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models.entities import CollectorProfile, Notification, RecyclerProfile, User
 from app.repositories.audit_repo import record_audit_log
 from app.schemas.auth import (
+    AdminBootstrapRequest,
     AuthTokenResponse,
     LoginRequest,
     ProfileUpdateRequest,
     RegisterRequest,
     UserResponse,
 )
+from app.services.admin_bootstrap import bootstrap_first_admin
 
 router = APIRouter(tags=["Auth & Profiles"])
+
+
+def _serialize_user(user: User) -> UserResponse:
+    city = user.city
+    if not city and user.collector_profile:
+        city = user.collector_profile.service_city
+    elif not city and user.recycler_profile:
+        city = user.recycler_profile.service_city
+    return UserResponse(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        phone=user.phone,
+        city=city,
+        role=user.role,
+        is_active=user.is_active,
+        is_approved=user.is_approved,
+        preferred_language=user.preferred_language,
+        created_at=user.created_at,
+    )
 
 
 @router.post("/auth/register", response_model=AuthTokenResponse, status_code=status.HTTP_201_CREATED)
@@ -32,12 +57,20 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
     # Collector applications require admin approval (is_approved=False).
     assigned_role = payload.requested_role
     is_approved = assigned_role == "customer"
+    resolved_city = (payload.city or payload.service_city or "").strip() or None
+
+    if assigned_role == "collector" and (not resolved_city or len(resolved_city) < 2):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Please enter your service city (at least 2 characters).",
+        )
 
     user = User(
         email=email_norm,
         password_hash=hash_password(payload.password),
         full_name=payload.full_name.strip(),
-        phone=payload.phone,
+        phone=payload.phone.strip() if payload.phone and payload.phone.strip() else None,
+        city=resolved_city,
         role=assigned_role,
         is_active=True,
         is_approved=is_approved,
@@ -50,7 +83,7 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
         db.add(
             CollectorProfile(
                 user_id=user.id,
-                service_city=payload.service_city or "Chennai",
+                service_city=resolved_city,
                 is_available=True,
                 active_workload=0,
                 max_capacity=8,
@@ -64,14 +97,55 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
         action="user_registered",
         entity_type="user",
         entity_id=user.id,
-        details={"role": assigned_role, "is_approved": is_approved},
+        details={"role": assigned_role, "is_approved": is_approved, "city": resolved_city},
         ip_address=client_ip,
     )
     db.commit()
     db.refresh(user)
 
     token = create_access_token(subject=user.id, role=user.role, email=user.email)
-    return AuthTokenResponse(access_token=token, user=UserResponse.model_validate(user))
+    return AuthTokenResponse(access_token=token, user=_serialize_user(user))
+
+
+@router.post("/auth/bootstrap-admin", response_model=AuthTokenResponse, status_code=status.HTTP_201_CREATED)
+def bootstrap_admin_endpoint(
+    payload: AdminBootstrapRequest,
+    request: Request,
+    x_bootstrap_token: Optional[str] = Header(default=None, alias="X-Bootstrap-Token"),
+    db: Session = Depends(get_db),
+):
+    """One-time, token-gated endpoint to provision the initial Admin account.
+
+    Disabled completely unless ADMIN_BOOTSTRAP_TOKEN (>=24 chars) is configured in
+    backend environment variables, and permanently refused once any Admin exists.
+    """
+    client_ip = request.client.host if request.client else "unknown"
+    rate_limiter.check(f"bootstrap_admin:{client_ip}", max_requests=5, window_seconds=60)
+
+    expected_token = (settings.admin_bootstrap_token or "").strip()
+    if len(expected_token) < 24:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="One-time Admin bootstrap is not enabled on this server.",
+        )
+    if not x_bootstrap_token or not hmac.compare_digest(x_bootstrap_token.strip(), expected_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing bootstrap token.",
+        )
+
+    admin_user = bootstrap_first_admin(
+        db,
+        email=payload.email,
+        password=payload.password,
+        full_name=payload.full_name,
+        phone=payload.phone,
+        city=payload.city,
+        source="bootstrap_endpoint",
+        ip_address=client_ip,
+    )
+    token = create_access_token(subject=admin_user.id, role=admin_user.role, email=admin_user.email)
+    return AuthTokenResponse(access_token=token, user=_serialize_user(admin_user))
 
 
 @router.post("/auth/login", response_model=AuthTokenResponse)
@@ -87,17 +161,17 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         raise HTTPException(status_code=403, detail="Account is deactivated.")
 
     token = create_access_token(subject=user.id, role=user.role, email=user.email)
-    return AuthTokenResponse(access_token=token, user=UserResponse.model_validate(user))
+    return AuthTokenResponse(access_token=token, user=_serialize_user(user))
 
 
 @router.get("/me", response_model=UserResponse)
 def get_me(current_user: User = Depends(get_current_user)):
-    return UserResponse.model_validate(current_user)
+    return _serialize_user(current_user)
 
 
 @router.get("/profiles/me", response_model=UserResponse)
 def get_profile_me(current_user: User = Depends(get_current_user)):
-    return UserResponse.model_validate(current_user)
+    return _serialize_user(current_user)
 
 
 @router.patch("/profiles/me", response_model=UserResponse)
@@ -110,11 +184,18 @@ def update_profile_me(
         current_user.full_name = payload.full_name.strip()
     if payload.phone is not None:
         current_user.phone = payload.phone.strip()
+    if payload.city is not None:
+        cleaned_city = payload.city.strip()
+        current_user.city = cleaned_city
+        if current_user.collector_profile:
+            current_user.collector_profile.service_city = cleaned_city
+        if current_user.recycler_profile:
+            current_user.recycler_profile.service_city = cleaned_city
     if payload.preferred_language is not None:
         current_user.preferred_language = payload.preferred_language
     db.commit()
     db.refresh(current_user)
-    return UserResponse.model_validate(current_user)
+    return _serialize_user(current_user)
 
 
 @router.get("/notifications")

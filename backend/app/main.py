@@ -44,6 +44,17 @@ async def lifespan(_app: FastAPI):
         if not (settings.supabase_service_role_key or "").strip():
             logger.warning("CONFIGURATION WARNING: SUPABASE_SERVICE_ROLE_KEY is empty; private Storage uploads will fail.")
     init_db()
+    try:
+        from sqlalchemy import inspect
+        from app.core.database import engine
+
+        cols = {c["name"] for c in inspect(engine).get_columns("users")}
+        if "city" not in cols:
+            logger.critical(
+                "SCHEMA WARNING: Column 'users.city' is missing. Apply database/migrations/004_add_user_city.sql."
+            )
+    except Exception as exc:
+        logger.warning("Startup schema inspection skipped: %s", exc)
     Path(settings.local_upload_dir).mkdir(parents=True, exist_ok=True)
     # Free-tier resilience: resume any jobs left queued while the service was asleep
     try:

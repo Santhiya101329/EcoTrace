@@ -243,7 +243,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           email: String(payload.email || ''),
           password: String(payload.password || ''),
           options: {
-            data: { full_name: String(payload.full_name || '') },
+            data: {
+              full_name: String(payload.full_name || ''),
+              phone: payload.phone ? String(payload.phone) : undefined,
+              city: payload.city ? String(payload.city) : payload.service_city ? String(payload.service_city) : undefined,
+            },
           },
         });
         if (sbError) {

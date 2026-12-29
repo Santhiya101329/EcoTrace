@@ -18,6 +18,7 @@ export interface UserProfile {
   email: string;
   full_name: string;
   phone?: string | null;
+  city?: string | null;
   role: UserRole;
   is_active: boolean;
   is_approved: boolean;

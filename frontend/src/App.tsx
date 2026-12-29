@@ -107,6 +107,7 @@ export function App() {
             <Route path="history" element={<AssignedPickupsPage historyOnly />} />
             <Route path="complaints" element={<ComplaintsPage roleType="collector" />} />
             <Route path="safety" element={<CollectorSafetyPage />} />
+            <Route path="profile" element={<ProfilePage />} />
           </Route>
 
           {/* Recycler Portal */}

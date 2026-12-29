@@ -177,4 +177,43 @@ describe('Auth & Role Routing Guards', () => {
     expect(await screen.findByText(/Sign in to EcoTrace/i)).toBeInTheDocument();
     expect(screen.queryByText(/Customer Dashboard View/i)).not.toBeInTheDocument();
   });
+
+  it('redirects authenticated Collector and Recycler to their own dashboards', async () => {
+    setStoredToken('valid-collector-jwt');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: 'u-col',
+          email: 'col@example.com',
+          full_name: 'Collector User',
+          role: 'collector',
+          is_active: true,
+          is_approved: true,
+          preferred_language: 'en',
+        }),
+        { status: 200 }
+      )
+    );
+    render(<TestAppRouter initialEntries={['/login']} />);
+    expect(await screen.findByText(/Collector Dashboard View/i)).toBeInTheDocument();
+
+    localStorage.clear();
+    setStoredToken('valid-recycler-jwt');
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: 'u-rec',
+          email: 'rec@example.com',
+          full_name: 'Recycler User',
+          role: 'recycler',
+          is_active: true,
+          is_approved: true,
+          preferred_language: 'en',
+        }),
+        { status: 200 }
+      )
+    );
+    render(<TestAppRouter initialEntries={['/']} />);
+    expect(await screen.findByText(/Recycler Dashboard View/i)).toBeInTheDocument();
+  });
 });

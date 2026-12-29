@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     jwt_secret_key: str = "dev-only-change-in-production-ecotrace-secret-key"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
+    admin_bootstrap_token: str = ""
 
     # Supabase (optional in local standalone dev)
     supabase_url: str = ""

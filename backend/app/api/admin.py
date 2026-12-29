@@ -1,12 +1,15 @@
 """Admin operations, queue monitoring, exception handling, certificate verification, and audit logs."""
+from collections import Counter
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import require_roles
 from app.core.database import get_db
 from app.models.entities import (
     Alert,
+    Assignment,
     AuditLog,
     BackgroundJob,
     Certificate,
@@ -14,6 +17,7 @@ from app.models.entities import (
     Complaint,
     Item,
     PickupRequest,
+    PickupStatusHistory,
     RecyclerProfile,
     User,
 )
@@ -35,6 +39,20 @@ def admin_dashboard(
     current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
+    total_customers = db.query(User).filter(User.role == "customer").count()
+    total_collectors = db.query(User).filter(User.role == "collector").count()
+    total_recyclers = db.query(User).filter(User.role == "recycler").count()
+    pending_collector_approvals = (
+        db.query(User)
+        .filter(User.role == "collector", User.is_approved.is_(False))
+        .count()
+    )
+    pending_recycler_approvals = (
+        db.query(RecyclerProfile)
+        .filter(RecyclerProfile.is_authorized.is_(False))
+        .count()
+    )
+    total_pickups = db.query(PickupRequest).count()
     pending_requests = (
         db.query(PickupRequest)
         .filter(PickupRequest.status.in_(["pending", "needs_review"]))
@@ -43,6 +61,11 @@ def admin_dashboard(
     active_pickups = (
         db.query(PickupRequest)
         .filter(PickupRequest.status.in_(["approved", "assigned", "on_the_way", "collected"]))
+        .count()
+    )
+    completed_pickups = (
+        db.query(PickupRequest)
+        .filter(PickupRequest.status.in_(["collected", "received", "processed"]))
         .count()
     )
     open_complaints = db.query(Complaint).filter(Complaint.status.in_(["open", "under_review"])).count()
@@ -55,6 +78,36 @@ def admin_dashboard(
     open_alerts = db.query(Alert).filter(Alert.status == "open").count()
     pending_certs = db.query(Certificate).filter(Certificate.status == "pending_verification").count()
 
+    total_ewaste_collected_kg = (
+        db.query(func.coalesce(func.sum(PickupRequest.actual_measured_weight_kg), 0.0))
+        .filter(
+            PickupRequest.status.in_(["collected", "received", "processed"]),
+            PickupRequest.actual_measured_weight_kg.isnot(None),
+        )
+        .scalar()
+        or 0.0
+    )
+
+    recent_logs = db.query(AuditLog).order_by(AuditLog.created_at.desc()).limit(8).all()
+    actor_ids = {l.actor_id for l in recent_logs if l.actor_id}
+    actors_by_id = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(actor_ids)).all()}
+        if actor_ids
+        else {}
+    )
+    recent_activity = [
+        {
+            "id": l.id,
+            "action": l.action,
+            "actor_role": l.actor_role or "system",
+            "actor_email": actors_by_id[l.actor_id].email if l.actor_id in actors_by_id else None,
+            "entity_type": l.entity_type,
+            "entity_id": l.entity_id,
+            "created_at": l.created_at,
+        }
+        for l in recent_logs
+    ]
+
     queue_stats = {
         "queued": db.query(BackgroundJob).filter(BackgroundJob.status == "queued").count(),
         "processing": db.query(BackgroundJob).filter(BackgroundJob.status == "processing").count(),
@@ -64,13 +117,22 @@ def admin_dashboard(
     }
 
     return {
+        "total_customers": total_customers,
+        "total_collectors": total_collectors,
+        "total_recyclers": total_recyclers,
+        "pending_collector_approvals": pending_collector_approvals,
+        "pending_recycler_approvals": pending_recycler_approvals,
+        "total_pickups": total_pickups,
         "pending_requests": pending_requests,
         "active_pickups": active_pickups,
+        "completed_pickups": completed_pickups,
         "open_complaints": open_complaints,
         "items_processed": items_processed,
         "unassigned_requests": unassigned_count,
         "open_safety_alerts": open_alerts,
         "pending_certificates": pending_certs,
+        "total_ewaste_collected_kg": round(float(total_ewaste_collected_kg), 2),
+        "recent_activity": recent_activity,
         "queue_stats": queue_stats,
     }
 
@@ -96,6 +158,7 @@ def admin_drain_queue(
 @router.get("/requests")
 def admin_list_requests(
     status: str | None = None,
+    search: str | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     paginated: bool = Query(default=False),
@@ -107,34 +170,78 @@ def admin_list_requests(
     query = db.query(PickupRequest).options(joinedload(PickupRequest.items))
     if status:
         query = query.filter(PickupRequest.status == status)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                PickupRequest.request_code.ilike(term),
+                PickupRequest.item_name.ilike(term),
+                PickupRequest.category.ilike(term),
+                PickupRequest.city.ilike(term),
+            )
+        )
     ordered = query.order_by(PickupRequest.created_at.desc())
 
-    def _serialize(p: PickupRequest):
-        return {
-            "id": p.id,
-            "request_code": p.request_code,
-            "customer_id": p.customer_id,
-            "category": p.category,
-            "item_name": p.item_name,
-            "quantity": p.quantity,
-            "photo_url": p.photo_url,
-            "city": p.city,
-            "address_line": p.address_line,
-            "preferred_date": str(p.preferred_date),
-            "preferred_time_slot": p.preferred_time_slot,
-            "status": p.status,
-            "validation_status": p.validation_status,
-            "validation_notes": p.validation_notes,
-            "actual_measured_weight_kg": p.actual_measured_weight_kg,
-            "weight_verification_status": p.weight_verification_status,
-            "qr_id": p.items[0].qr_id if p.items else None,
-            "created_at": p.created_at,
-        }
+    def _enrich(rows: list[PickupRequest]):
+        if not rows:
+            return []
+        cust_ids = {p.customer_id for p in rows}
+        pickup_ids = [p.id for p in rows]
+        customers = (
+            {u.id: u for u in db.query(User).filter(User.id.in_(cust_ids)).all()}
+            if cust_ids
+            else {}
+        )
+        active_asgs = (
+            db.query(Assignment)
+            .filter(Assignment.pickup_request_id.in_(pickup_ids), Assignment.is_active.is_(True))
+            .all()
+        )
+        asg_by_pickup = {a.pickup_request_id: a for a in active_asgs}
+        col_ids = {a.collector_id for a in active_asgs if a.collector_id}
+        collectors = (
+            {u.id: u for u in db.query(User).filter(User.id.in_(col_ids)).all()}
+            if col_ids
+            else {}
+        )
+        out = []
+        for p in rows:
+            cust = customers.get(p.customer_id)
+            asg = asg_by_pickup.get(p.id)
+            col = collectors.get(asg.collector_id) if asg else None
+            out.append(
+                {
+                    "id": p.id,
+                    "request_code": p.request_code,
+                    "customer_id": p.customer_id,
+                    "customer_name": cust.full_name if cust else None,
+                    "customer_email": cust.email if cust else None,
+                    "assigned_collector_id": asg.collector_id if asg else None,
+                    "assigned_collector_name": col.full_name if col else None,
+                    "assignment_status": asg.status if asg else None,
+                    "category": p.category,
+                    "item_name": p.item_name,
+                    "quantity": p.quantity,
+                    "photo_url": p.photo_url,
+                    "city": p.city,
+                    "address_line": p.address_line,
+                    "preferred_date": str(p.preferred_date),
+                    "preferred_time_slot": p.preferred_time_slot,
+                    "status": p.status,
+                    "validation_status": p.validation_status,
+                    "validation_notes": p.validation_notes,
+                    "actual_measured_weight_kg": p.actual_measured_weight_kg,
+                    "weight_verification_status": p.weight_verification_status,
+                    "qr_id": p.items[0].qr_id if p.items else None,
+                    "created_at": p.created_at,
+                }
+            )
+        return out
 
     if paginated:
         rows, total_records, total_pages = paginate_query(ordered, page=page, page_size=page_size)
         return {
-            "items": [_serialize(p) for p in rows],
+            "items": _enrich(rows),
             "page": page,
             "page_size": page_size,
             "total_records": total_records,
@@ -144,7 +251,40 @@ def admin_list_requests(
     eff_limit = limit if limit is not None else 100
     eff_offset = offset if offset is not None else (page - 1) * page_size
     pickups = ordered.offset(eff_offset).limit(eff_limit).all()
-    return [_serialize(p) for p in pickups]
+    return _enrich(pickups)
+
+
+@router.get("/pickups/{pickup_id}/history")
+def admin_pickup_history(
+    pickup_id: str,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    pickup = db.query(PickupRequest).filter(PickupRequest.id == pickup_id).first()
+    if not pickup:
+        raise HTTPException(status_code=404, detail="Pickup request not found.")
+    history = (
+        db.query(PickupStatusHistory)
+        .filter(PickupStatusHistory.pickup_request_id == pickup.id)
+        .order_by(PickupStatusHistory.created_at.asc())
+        .all()
+    )
+    return {
+        "pickup_id": pickup.id,
+        "request_code": pickup.request_code,
+        "status": pickup.status,
+        "history": [
+            {
+                "id": h.id,
+                "from_status": h.from_status,
+                "to_status": h.to_status,
+                "actor_role": h.actor_role,
+                "reason": h.reason,
+                "created_at": h.created_at,
+            }
+            for h in history
+        ],
+    }
 
 
 @router.post("/pickups/{pickup_id}/approve")
@@ -254,8 +394,37 @@ def admin_assign_pickup(
     pickup = db.query(PickupRequest).filter(PickupRequest.id == pickup_id).first()
     if not pickup:
         raise HTTPException(status_code=404, detail="Pickup request not found.")
-    if pickup.status not in ("approved", "assignment_failed"):
-        raise HTTPException(status_code=409, detail=f"Pickup must be approved/assignment_failed to assign (current: '{pickup.status}').")
+    if pickup.status not in ("approved", "assignment_failed", "assigned"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Pickup must be approved, assignment_failed, or assigned to reassign (current: '{pickup.status}').",
+        )
+
+    # Support safe reassignment by retiring the previous active assignment first
+    prev_active = (
+        db.query(Assignment)
+        .filter(Assignment.pickup_request_id == pickup.id, Assignment.is_active.is_(True))
+        .first()
+    )
+    if prev_active:
+        if prev_active.collector_id == payload.collector_id:
+            return {
+                "assignment_id": prev_active.id,
+                "collector_id": prev_active.collector_id,
+                "pickup_status": pickup.status,
+                "reason": prev_active.assignment_reason,
+            }
+        prev_active.is_active = False
+        prev_active.status = "cancelled"
+        prev_prof = (
+            db.query(CollectorProfile)
+            .filter(CollectorProfile.user_id == prev_active.collector_id)
+            .first()
+        )
+        if prev_prof and prev_prof.active_workload > 0:
+            prev_prof.active_workload -= 1
+        pickup.status = "approved"
+        db.commit()
 
     assignment = auto_assign_collector(
         db,
@@ -266,7 +435,7 @@ def admin_assign_pickup(
         manual_reason=payload.reason,
     )
     if not assignment:
-        raise HTTPException(status_code=409, detail="No eligible collector available or selected collector at capacity.")
+        raise HTTPException(status_code=409, detail="No eligible approved collector available or selected collector at capacity.")
     return {
         "assignment_id": assignment.id,
         "collector_id": assignment.collector_id,
@@ -319,6 +488,9 @@ def admin_approve_collector(
     if not user:
         raise HTTPException(status_code=404, detail="Collector account not found.")
     user.is_approved = True
+    prof = db.query(CollectorProfile).filter(CollectorProfile.user_id == user.id).first()
+    if prof:
+        prof.is_available = True
     record_audit_log(
         db,
         actor_id=current_user.id,
@@ -327,8 +499,51 @@ def admin_approve_collector(
         entity_type="user",
         entity_id=user.id,
     )
+    create_notification(
+        db,
+        user_id=user.id,
+        title="Collector account approved",
+        body="Your EcoTrace Collector application has been approved by Admin.",
+        notification_type="account",
+    )
     db.commit()
     return {"user_id": user.id, "is_approved": True}
+
+
+@router.post("/collectors/{collector_user_id}/reject")
+def admin_reject_collector(
+    collector_user_id: str,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    user = (
+        db.query(User)
+        .filter(User.id == collector_user_id, User.role == "collector")
+        .first()
+    )
+    if not user:
+        raise HTTPException(status_code=404, detail="Collector account not found.")
+    user.is_approved = False
+    prof = db.query(CollectorProfile).filter(CollectorProfile.user_id == user.id).first()
+    if prof:
+        prof.is_available = False
+    record_audit_log(
+        db,
+        actor_id=current_user.id,
+        actor_role=current_user.role,
+        action="collector_rejected",
+        entity_type="user",
+        entity_id=user.id,
+    )
+    create_notification(
+        db,
+        user_id=user.id,
+        title="Collector application status updated",
+        body="Your EcoTrace Collector application is not approved for active pickups.",
+        notification_type="account",
+    )
+    db.commit()
+    return {"user_id": user.id, "is_approved": False}
 
 
 @router.get("/recyclers")
@@ -433,6 +648,31 @@ def admin_authorize_recycler(
     return {"id": rec.id, "is_authorized": True}
 
 
+@router.post("/recyclers/{recycler_id}/reject")
+def admin_reject_recycler(
+    recycler_id: str,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    rec = db.query(RecyclerProfile).filter(RecyclerProfile.id == recycler_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Recycler profile not found.")
+    rec.is_authorized = False
+    user = db.query(User).filter(User.id == rec.user_id).first()
+    if user:
+        user.is_approved = False
+    record_audit_log(
+        db,
+        actor_id=current_user.id,
+        actor_role=current_user.role,
+        action="recycler_rejected",
+        entity_type="recycler_profile",
+        entity_id=rec.id,
+    )
+    db.commit()
+    return {"id": rec.id, "is_authorized": False}
+
+
 @router.get("/certificates")
 def admin_list_certificates(
     current_user: User = Depends(require_roles("admin")),
@@ -504,6 +744,8 @@ def admin_verify_certificate(
 
 @router.get("/users")
 def admin_list_users(
+    search: str | None = None,
+    role: str | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     paginated: bool = Query(default=False),
@@ -512,7 +754,19 @@ def admin_list_users(
     current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
-    ordered = db.query(User).order_by(User.created_at.desc())
+    query = db.query(User)
+    if role and role.strip():
+        query = query.filter(User.role == role.strip().lower())
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                User.email.ilike(term),
+                User.full_name.ilike(term),
+                User.city.ilike(term),
+            )
+        )
+    ordered = query.order_by(User.created_at.desc())
 
     def _serialize(u: User):
         return {
@@ -520,6 +774,7 @@ def admin_list_users(
             "email": u.email,
             "full_name": u.full_name,
             "phone": u.phone,
+            "city": u.city,
             "role": u.role,
             "is_active": u.is_active,
             "is_approved": u.is_approved,
@@ -565,6 +820,9 @@ def admin_update_user(
     if payload.phone is not None:
         user.phone = payload.phone.strip()
         changed_fields["phone"] = user.phone
+    if payload.city is not None:
+        user.city = payload.city.strip()
+        changed_fields["city"] = user.city
     if payload.is_active is not None:
         user.is_active = payload.is_active
         changed_fields["is_active"] = user.is_active
@@ -591,6 +849,7 @@ def admin_update_user(
         "email": user.email,
         "full_name": user.full_name,
         "phone": user.phone,
+        "city": user.city,
         "role": user.role,
         "is_active": user.is_active,
         "is_approved": user.is_approved,
@@ -634,23 +893,34 @@ def admin_list_audit_logs(
 ):
     ordered = db.query(AuditLog).order_by(AuditLog.created_at.desc())
 
-    def _serialize(l: AuditLog):
-        return {
-            "id": l.id,
-            "actor_id": l.actor_id,
-            "actor_role": l.actor_role,
-            "action": l.action,
-            "entity_type": l.entity_type,
-            "entity_id": l.entity_id,
-            "details_json": l.details_json,
-            "ip_address": l.ip_address,
-            "created_at": l.created_at,
-        }
+    def _serialize_logs(rows: list[AuditLog]):
+        actor_ids = {l.actor_id for l in rows if l.actor_id}
+        actors = (
+            {u.id: u for u in db.query(User).filter(User.id.in_(actor_ids)).all()}
+            if actor_ids
+            else {}
+        )
+        return [
+            {
+                "id": l.id,
+                "actor_id": l.actor_id,
+                "actor_email": actors[l.actor_id].email if l.actor_id in actors else None,
+                "actor_name": actors[l.actor_id].full_name if l.actor_id in actors else None,
+                "actor_role": l.actor_role,
+                "action": l.action,
+                "entity_type": l.entity_type,
+                "entity_id": l.entity_id,
+                "details_json": l.details_json,
+                "ip_address": l.ip_address,
+                "created_at": l.created_at,
+            }
+            for l in rows
+        ]
 
     if paginated:
         rows, total_records, total_pages = paginate_query(ordered, page=page, page_size=page_size)
         return {
-            "items": [_serialize(l) for l in rows],
+            "items": _serialize_logs(rows),
             "page": page,
             "page_size": page_size,
             "total_records": total_records,
@@ -660,4 +930,73 @@ def admin_list_audit_logs(
     eff_limit = limit if limit is not None else 100
     eff_offset = offset if offset is not None else (page - 1) * page_size
     logs = ordered.offset(eff_offset).limit(eff_limit).all()
-    return [_serialize(l) for l in logs]
+    return _serialize_logs(logs)
+
+
+@router.get("/analytics")
+def admin_analytics(
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Real DB-aggregated analytics for Admin Reports & Analytics."""
+    pickups = db.query(PickupRequest).all()
+    users = db.query(User).all()
+    collectors = (
+        db.query(CollectorProfile, User)
+        .join(User, User.id == CollectorProfile.user_id)
+        .all()
+    )
+    recyclers = db.query(RecyclerProfile).all()
+
+    status_counts = Counter(p.status for p in pickups)
+    role_counts = Counter(u.role for u in users)
+
+    collector_activity = []
+    for prof, col_user in collectors:
+        completed_count = (
+            db.query(Assignment)
+            .filter(Assignment.collector_id == col_user.id, Assignment.status == "completed")
+            .count()
+        )
+        total_asg = db.query(Assignment).filter(Assignment.collector_id == col_user.id).count()
+        collector_activity.append(
+            {
+                "name": col_user.full_name,
+                "city": prof.service_city,
+                "active_workload": prof.active_workload,
+                "completed_pickups": completed_count,
+                "total_assignments": total_asg,
+                "is_approved": col_user.is_approved,
+            }
+        )
+
+    recycler_activity = []
+    for rec in recyclers:
+        assigned_count = (
+            db.query(PickupRequest)
+            .filter(PickupRequest.assigned_recycler_id == rec.id)
+            .count()
+        )
+        processed_count = (
+            db.query(PickupRequest)
+            .filter(PickupRequest.assigned_recycler_id == rec.id, PickupRequest.status == "processed")
+            .count()
+        )
+        certs_count = db.query(Certificate).filter(Certificate.recycler_id == rec.id).count()
+        recycler_activity.append(
+            {
+                "facility_name": rec.facility_name,
+                "city": rec.service_city,
+                "assigned_pickups": assigned_count,
+                "processed_pickups": processed_count,
+                "certificates_issued": certs_count,
+                "is_authorized": rec.is_authorized,
+            }
+        )
+
+    return {
+        "status_distribution": [{"status": k, "count": v} for k, v in status_counts.items()],
+        "role_distribution": [{"role": k, "count": v} for k, v in role_counts.items()],
+        "collector_activity": collector_activity,
+        "recycler_activity": recycler_activity,
+    }

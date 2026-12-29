@@ -112,6 +112,7 @@ def auto_assign_collector(
                 User.id == forced_collector_id,
                 User.role == "collector",
                 User.is_active.is_(True),
+                User.is_approved.is_(True),
             )
             .first()
         )
