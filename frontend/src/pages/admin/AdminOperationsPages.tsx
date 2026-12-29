@@ -76,7 +76,8 @@ export function AdminRequestsPage() {
     targetStatus = statusFilter,
     targetSearch = searchTerm,
     targetDateFrom = dateFrom,
-    targetDateTo = dateTo
+    targetDateTo = dateTo,
+    silent = false
   ) => {
     if (isPreviewMode) {
       setRequests(SAMPLE_PICKUPS);
@@ -84,7 +85,7 @@ export function AdminRequestsPage() {
       setTotalPages(1);
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const qs = new URLSearchParams({
@@ -102,17 +103,34 @@ export function AdminRequestsPage() {
       setTotalPages(res.total_pages);
       setTotalRecords(res.total_records);
     } catch (err: any) {
-      setError(err?.message || 'Failed to load pickup requests.');
-      setRequests([]);
+      if (!silent) {
+        setError(err?.message || 'Failed to load pickup requests.');
+        setRequests([]);
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load(1, statusFilter, searchTerm, dateFrom, dateTo);
+    load(page, statusFilter, searchTerm, dateFrom, dateTo, false);
     loadCollectors();
   }, [isPreviewMode]);
+
+  useEffect(() => {
+    if (isPreviewMode) return;
+    const timer = window.setInterval(() => {
+      if (
+        (typeof document === 'undefined' || !document.hidden) &&
+        !busyPickupId &&
+        !assignModalPickup &&
+        !rejectModalPickup
+      ) {
+        load(page, statusFilter, searchTerm, dateFrom, dateTo, true);
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [isPreviewMode, page, statusFilter, searchTerm, dateFrom, dateTo, busyPickupId, assignModalPickup, rejectModalPickup]);
 
   const resetFilters = () => {
     setStatusFilter('');

@@ -5,6 +5,7 @@ import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { StatCard } from '../../components/ui/StatCard';
 import { StatusBadge } from '../../components/ui/StatusBadge';
+import { ErrorState, LoadingSpinner } from '../../components/ui/States';
 import { apiRequest } from '../../services/api';
 import { SAMPLE_ASSIGNMENTS } from '../../services/samplePreviewData';
 import { useAuth } from '../../hooks/useAuth';
@@ -13,15 +14,29 @@ import type { AssignmentRecord } from '../../types';
 export function CollectorDashboard() {
   const { isPreviewMode } = useAuth();
   const [assignments, setAssignments] = useState<AssignmentRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const load = async () => {
+    setLoading(true);
+    setError(null);
     if (isPreviewMode) {
       setAssignments(SAMPLE_ASSIGNMENTS);
+      setLoading(false);
       return;
     }
-    apiRequest<AssignmentRecord[]>('/collector/assignments')
-      .then(setAssignments)
-      .catch(() => setAssignments([]));
+    try {
+      const data = await apiRequest<AssignmentRecord[]>('/collector/assignments');
+      setAssignments(data);
+    } catch (err: any) {
+      setError(err?.message || 'Unable to load collector assignments.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
   }, [isPreviewMode]);
 
   const active = assignments.filter((a) => a.is_active);
@@ -50,6 +65,10 @@ export function CollectorDashboard() {
         <StatCard title="Completed pickups" value={completed.length} accent="green" icon={<CheckCircle2 className="w-5 h-5" />} />
       </div>
 
+      {loading && <LoadingSpinner label="Loading collector assignments..." />}
+      {error && <ErrorState message={error} onRetry={load} />}
+
+      {!loading && !error && (
       <Card className="space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-bold text-eco-dark">Assigned pickups</h2>
@@ -81,6 +100,7 @@ export function CollectorDashboard() {
           </div>
         )}
       </Card>
+      )}
     </div>
   );
 }

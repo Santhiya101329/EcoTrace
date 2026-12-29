@@ -299,4 +299,93 @@ describe('EcoTrace Design System & Core UI', () => {
     fetchSpy.mockRestore();
     localStorage.clear();
   });
+
+  it('supports Voice Assistant speech-to-text -> /ai/voice-query -> spoken reply and mic permission error handling', async () => {
+    const user = userEvent.setup();
+    const speakMock = vi.fn();
+    const cancelMock = vi.fn();
+    (window as any).speechSynthesis = { speak: speakMock, cancel: cancelMock };
+    (globalThis as any).SpeechSynthesisUtterance = class {
+      text: string;
+      lang = 'en-IN';
+      rate = 1;
+      onstart: (() => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    };
+
+    let activeRecognition: any = null;
+    class MockSpeechRecognition {
+      lang = 'en-IN';
+      continuous = false;
+      interimResults = false;
+      onresult: ((e: any) => void) | null = null;
+      onerror: ((e: any) => void) | null = null;
+      onend: (() => void) | null = null;
+      constructor() {
+        activeRecognition = this;
+      }
+      start() {}
+      stop() {
+        this.onend?.();
+      }
+    }
+    (window as any).SpeechRecognition = MockSpeechRecognition;
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/ai/health')) {
+        return new Response(JSON.stringify({ status: 'configured', key_present: true }), { status: 200 });
+      }
+      if (url.endsWith('/ai/voice-query')) {
+        return new Response(
+          JSON.stringify({
+            reply: 'You can book an e-waste pickup from Customer Book Pickup.',
+            provider: 'gemini',
+            model: 'gemini-live-active-flash',
+            language: 'en',
+            role_context: 'public',
+            suggested_actions: [],
+            live_data_used: false,
+            error_type: null,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <AiChatbot />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    await user.click(screen.getByRole('button', { name: /Open EcoTrace AI Assistant/i }));
+    await user.click(screen.getByRole('button', { name: /Start voice input/i }));
+    expect(screen.getByText(/Listening \(English\)/i)).toBeInTheDocument();
+
+    // Simulate two speech result events -> duplicate submission guard sends only once!
+    activeRecognition.onresult?.({ results: [[{ transcript: 'How do I book an e-waste pickup?' }]] });
+    activeRecognition.onresult?.({ results: [[{ transcript: 'How do I book an e-waste pickup?' }]] });
+    activeRecognition.onend?.();
+
+    expect(await screen.findByText(/You can book an e-waste pickup from Customer Book Pickup\./i)).toBeInTheDocument();
+    expect(speakMock).toHaveBeenCalledTimes(1);
+    const voiceCalls = fetchSpy.mock.calls.filter(([u]) => String(u).endsWith('/ai/voice-query'));
+    expect(voiceCalls).toHaveLength(1);
+
+    // Simulate microphone permission denial -> clear error banner shown
+    await user.click(screen.getByRole('button', { name: /Start voice input/i }));
+    activeRecognition.onerror?.({ error: 'not-allowed' });
+    expect(await screen.findByText(/Microphone permission was denied/i)).toBeInTheDocument();
+
+    fetchSpy.mockRestore();
+    delete (window as any).SpeechRecognition;
+  });
 });

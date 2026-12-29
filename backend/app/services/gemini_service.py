@@ -5,6 +5,8 @@ SECURITY:
 - NEVER mutates database records, approves pickups, verifies OTPs, or verifies certificates.
 - Handles missing key, invalid key, quota exhaustion (429), and timeouts gracefully.
 """
+from datetime import datetime, timedelta, timezone
+import logging
 from typing import Any, Dict, List, Optional
 import httpx
 from sqlalchemy.orm import Session
@@ -220,16 +222,103 @@ def _normalize_gemini_contents(
     return turns
 
 
+logger = logging.getLogger("ecotrace.ai")
+
+_MODEL_CACHE: Dict[str, Any] = {"model": None, "candidates": [], "expires_at": None}
+_EXCLUDED_MODEL_TOKENS = (
+    "embedding",
+    "aqa",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "computer-use",
+    "robotics",
+    "learnlm",
+)
+_PREFERRED_MODEL_ORDER = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+)
+
+
+def _rank_discovered_models(raw_models: List[Dict[str, Any]]) -> List[str]:
+    eligible: List[str] = []
+    for item in raw_models:
+        name = str(item.get("name") or "").strip()
+        if name.startswith("models/"):
+            name = name[len("models/"):]
+        if not name or not name.startswith("gemini"):
+            continue
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        lower = name.lower()
+        if any(tok in lower for tok in _EXCLUDED_MODEL_TOKENS):
+            continue
+        eligible.append(name)
+
+    def _sort_key(model_name: str) -> tuple[int, int, str]:
+        lower = model_name.lower()
+        for idx, pref in enumerate(_PREFERRED_MODEL_ORDER):
+            if lower == pref:
+                return (0, idx, lower)
+        if "flash" in lower and "lite" in lower:
+            return (1, 0, lower)
+        if "flash" in lower:
+            return (1, 1, lower)
+        return (2, 0, lower)
+
+    eligible.sort(key=_sort_key)
+    return eligible
+
+
+async def _discover_models(client: httpx.AsyncClient, api_key: str) -> List[str]:
+    now = datetime.now(timezone.utc)
+    if (
+        _MODEL_CACHE["candidates"]
+        and _MODEL_CACHE["expires_at"]
+        and now < _MODEL_CACHE["expires_at"]
+    ):
+        return list(_MODEL_CACHE["candidates"])
+
+    try:
+        resp = await client.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
+        )
+        if resp.status_code < 300:
+            ranked = _rank_discovered_models(resp.json().get("models") or [])
+            if ranked:
+                _MODEL_CACHE["candidates"] = ranked[:5]
+                _MODEL_CACHE["expires_at"] = now + timedelta(minutes=30)
+                logger.info("Discovered Gemini models: %s", _MODEL_CACHE["candidates"])
+                return list(_MODEL_CACHE["candidates"])
+        else:
+            logger.warning("Gemini ListModels returned HTTP %s", resp.status_code)
+    except Exception as exc:
+        logger.warning("Gemini ListModels failed: %s", type(exc).__name__)
+    return []
+
+
 def get_ai_health() -> Dict[str, Any]:
     configured = bool(
         settings.gemini_api_key
         and settings.gemini_api_key.strip()
         and settings.gemini_api_key != "your_gemini_api_key"
     )
+    active_model = _MODEL_CACHE.get("model") or settings.gemini_model
     return {
         "status": "configured" if configured else "unconfigured",
         "provider": "gemini",
-        "model": settings.gemini_model,
+        "model": active_model,
         "key_present": configured,
         "note": (
             "Gemini backend integration is configured."
@@ -277,23 +366,42 @@ async def generate_ai_reply(
         "generationConfig": {"temperature": 0.3, "maxOutputTokens": 700},
     }
 
-    primary_model = (settings.gemini_model or "gemini-2.0-flash").strip()
+    primary_model = (_MODEL_CACHE.get("model") or settings.gemini_model or "gemini-2.5-flash").strip()
     model_candidates: List[str] = []
-    for candidate in (primary_model, "gemini-2.5-flash", "gemini-2.0-flash"):
-        if candidate and candidate not in model_candidates:
-            model_candidates.append(candidate)
+    for candidate in (
+        primary_model,
+        settings.gemini_model,
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+    ):
+        cleaned = (candidate or "").strip()
+        if cleaned and cleaned not in model_candidates:
+            model_candidates.append(cleaned)
 
     used_model = primary_model
     resp: Optional[httpx.Response] = None
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             for candidate_model in model_candidates:
                 used_model = candidate_model
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
-                resp = await client.post(url, params={"key": api_key}, json=payload)
+                resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code != 404:
                     break
+
+            # If hardcoded/env candidates returned 404, query ListModels for the active API key and retry
+            if resp is not None and resp.status_code == 404:
+                discovered = await _discover_models(client, api_key)
+                tried = set(model_candidates)
+                for disc_model in [m for m in discovered if m not in tried][:3]:
+                    used_model = disc_model
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{disc_model}:generateContent"
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code != 404:
+                        break
 
         assert resp is not None
         if resp.status_code == 429:
@@ -343,6 +451,8 @@ async def generate_ai_reply(
             }
 
         data = resp.json()
+        _MODEL_CACHE["model"] = used_model
+        _MODEL_CACHE["expires_at"] = datetime.now(timezone.utc) + timedelta(minutes=30)
         candidates = data.get("candidates") or []
         parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
         text = "".join(p.get("text", "") for p in parts).strip()

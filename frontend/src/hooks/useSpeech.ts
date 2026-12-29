@@ -16,6 +16,8 @@ export function useSpeech(language: 'en' | 'ta') {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const submittedRef = useRef(false);
+  const intentionalStopRef = useRef(false);
 
   const SpeechRecCtor =
     typeof window !== 'undefined'
@@ -27,11 +29,19 @@ export function useSpeech(language: 'en' | 'ta') {
 
   useEffect(() => {
     return () => {
+      intentionalStopRef.current = true;
       recognitionRef.current?.stop();
       if (isSynthesisSupported) {
         window.speechSynthesis.cancel();
       }
     };
+  }, [isSynthesisSupported]);
+
+  const stopSpeaking = useCallback(() => {
+    if (isSynthesisSupported) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
   }, [isSynthesisSupported]);
 
   const startListening = useCallback(
@@ -41,6 +51,10 @@ export function useSpeech(language: 'en' | 'ta') {
         setSpeechError('Voice input is not supported in this browser. You can type your question instead.');
         return;
       }
+      if (isListening) return;
+      stopSpeaking();
+      submittedRef.current = false;
+      intentionalStopRef.current = false;
       try {
         const recognition: SpeechRecognitionInstance = new SpeechRecCtor();
         recognition.lang = language === 'ta' ? 'ta-IN' : 'en-IN';
@@ -48,16 +62,26 @@ export function useSpeech(language: 'en' | 'ta') {
         recognition.interimResults = false;
 
         recognition.onresult = (event: any) => {
+          if (submittedRef.current) return;
           const transcript = event.results?.[0]?.[0]?.transcript?.trim();
           if (transcript) {
+            submittedRef.current = true;
             onTranscript(transcript);
           }
         };
         recognition.onerror = (event: any) => {
+          if (event.error === 'aborted' && intentionalStopRef.current) {
+            setIsListening(false);
+            return;
+          }
           if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
             setSpeechError('Microphone permission was denied. Allow microphone access or type your message.');
           } else if (event.error === 'no-speech') {
             setSpeechError('No speech detected. Please try speaking again.');
+          } else if (event.error === 'audio-capture') {
+            setSpeechError('No working microphone was found on this device.');
+          } else if (event.error === 'network') {
+            setSpeechError('Speech recognition requires browser network connectivity.');
           } else {
             setSpeechError(`Voice recognition error: ${event.error}`);
           }
@@ -75,10 +99,11 @@ export function useSpeech(language: 'en' | 'ta') {
         setIsListening(false);
       }
     },
-    [SpeechRecCtor, language]
+    [SpeechRecCtor, isListening, language, stopSpeaking]
   );
 
   const stopListening = useCallback(() => {
+    intentionalStopRef.current = true;
     recognitionRef.current?.stop();
     setIsListening(false);
   }, []);
@@ -101,13 +126,6 @@ export function useSpeech(language: 'en' | 'ta') {
     },
     [isSynthesisSupported, language]
   );
-
-  const stopSpeaking = useCallback(() => {
-    if (isSynthesisSupported) {
-      window.speechSynthesis.cancel();
-    }
-    setIsSpeaking(false);
-  }, [isSynthesisSupported]);
 
   return {
     isRecognitionSupported,

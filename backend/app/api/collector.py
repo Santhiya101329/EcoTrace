@@ -1,7 +1,7 @@
 """Collector assignment, active trip GPS tracking, geofence arrival, and handover completion routes."""
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import require_roles
 from app.core.config import settings
@@ -47,11 +47,27 @@ def list_collector_assignments(
     if current_user.role == "collector":
         query = query.filter(Assignment.collector_id == current_user.id)
     assignments = query.order_by(Assignment.created_at.desc()).all()
+    if not assignments:
+        return []
+
+    pickup_ids = [a.pickup_request_id for a in assignments]
+    asg_ids = [a.id for a in assignments]
+    pickups_by_id = {
+        str(p.id): p
+        for p in db.query(PickupRequest)
+        .options(joinedload(PickupRequest.items))
+        .filter(PickupRequest.id.in_(pickup_ids))
+        .all()
+    }
+    handovers_by_asg = {
+        str(h.assignment_id): h
+        for h in db.query(Handover).filter(Handover.assignment_id.in_(asg_ids)).all()
+    }
 
     results = []
     for a in assignments:
-        pickup = db.query(PickupRequest).filter(PickupRequest.id == a.pickup_request_id).first()
-        handover = db.query(Handover).filter(Handover.assignment_id == a.id).first()
+        pickup = pickups_by_id.get(str(a.pickup_request_id))
+        handover = handovers_by_asg.get(str(a.id))
         results.append(
             {
                 "id": a.id,

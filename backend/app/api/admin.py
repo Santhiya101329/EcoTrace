@@ -1006,61 +1006,86 @@ def admin_analytics(
     current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
-    """Real DB-aggregated analytics for Admin Reports & Analytics."""
-    pickups = db.query(PickupRequest).all()
-    users = db.query(User).all()
+    """Real DB-aggregated analytics for Admin Reports & Analytics using grouped SQL queries."""
+    status_counts = {
+        k: int(v)
+        for k, v in db.query(PickupRequest.status, func.count(PickupRequest.id))
+        .group_by(PickupRequest.status)
+        .all()
+    }
+    role_counts = {
+        k: int(v)
+        for k, v in db.query(User.role, func.count(User.id)).group_by(User.role).all()
+    }
+
     collectors = (
         db.query(CollectorProfile, User)
         .join(User, User.id == CollectorProfile.user_id)
         .all()
     )
+    asg_rows = (
+        db.query(Assignment.collector_id, Assignment.status, func.count(Assignment.id))
+        .group_by(Assignment.collector_id, Assignment.status)
+        .all()
+    )
+    total_asg_by_col: dict[str, int] = {}
+    completed_by_col: dict[str, int] = {}
+    for cid, st, cnt in asg_rows:
+        c_key = as_str_id(cid)
+        if not c_key:
+            continue
+        total_asg_by_col[c_key] = total_asg_by_col.get(c_key, 0) + int(cnt)
+        if st == "completed":
+            completed_by_col[c_key] = completed_by_col.get(c_key, 0) + int(cnt)
+
+    collector_activity = [
+        {
+            "name": col_user.full_name,
+            "city": prof.service_city,
+            "active_workload": prof.active_workload,
+            "completed_pickups": completed_by_col.get(as_str_id(col_user.id) or "", 0),
+            "total_assignments": total_asg_by_col.get(as_str_id(col_user.id) or "", 0),
+            "is_approved": col_user.is_approved,
+        }
+        for prof, col_user in collectors
+    ]
+
     recyclers = db.query(RecyclerProfile).all()
+    rec_pickup_rows = (
+        db.query(PickupRequest.assigned_recycler_id, PickupRequest.status, func.count(PickupRequest.id))
+        .filter(PickupRequest.assigned_recycler_id.isnot(None))
+        .group_by(PickupRequest.assigned_recycler_id, PickupRequest.status)
+        .all()
+    )
+    assigned_by_rec: dict[str, int] = {}
+    processed_by_rec: dict[str, int] = {}
+    for rid, st, cnt in rec_pickup_rows:
+        r_key = as_str_id(rid)
+        if not r_key:
+            continue
+        assigned_by_rec[r_key] = assigned_by_rec.get(r_key, 0) + int(cnt)
+        if st == "processed":
+            processed_by_rec[r_key] = processed_by_rec.get(r_key, 0) + int(cnt)
 
-    status_counts = Counter(p.status for p in pickups)
-    role_counts = Counter(u.role for u in users)
+    certs_by_rec = {
+        as_str_id(rid): int(cnt)
+        for rid, cnt in db.query(Certificate.recycler_id, func.count(Certificate.id))
+        .group_by(Certificate.recycler_id)
+        .all()
+        if rid
+    }
 
-    collector_activity = []
-    for prof, col_user in collectors:
-        completed_count = (
-            db.query(Assignment)
-            .filter(Assignment.collector_id == col_user.id, Assignment.status == "completed")
-            .count()
-        )
-        total_asg = db.query(Assignment).filter(Assignment.collector_id == col_user.id).count()
-        collector_activity.append(
-            {
-                "name": col_user.full_name,
-                "city": prof.service_city,
-                "active_workload": prof.active_workload,
-                "completed_pickups": completed_count,
-                "total_assignments": total_asg,
-                "is_approved": col_user.is_approved,
-            }
-        )
-
-    recycler_activity = []
-    for rec in recyclers:
-        assigned_count = (
-            db.query(PickupRequest)
-            .filter(PickupRequest.assigned_recycler_id == rec.id)
-            .count()
-        )
-        processed_count = (
-            db.query(PickupRequest)
-            .filter(PickupRequest.assigned_recycler_id == rec.id, PickupRequest.status == "processed")
-            .count()
-        )
-        certs_count = db.query(Certificate).filter(Certificate.recycler_id == rec.id).count()
-        recycler_activity.append(
-            {
-                "facility_name": rec.facility_name,
-                "city": rec.service_city,
-                "assigned_pickups": assigned_count,
-                "processed_pickups": processed_count,
-                "certificates_issued": certs_count,
-                "is_authorized": rec.is_authorized,
-            }
-        )
+    recycler_activity = [
+        {
+            "facility_name": rec.facility_name,
+            "city": rec.service_city,
+            "assigned_pickups": assigned_by_rec.get(as_str_id(rec.id) or "", 0),
+            "processed_pickups": processed_by_rec.get(as_str_id(rec.id) or "", 0),
+            "certificates_issued": certs_by_rec.get(as_str_id(rec.id) or "", 0),
+            "is_authorized": rec.is_authorized,
+        }
+        for rec in recyclers
+    ]
 
     return {
         "status_distribution": [{"status": k, "count": v} for k, v in status_counts.items()],

@@ -69,7 +69,7 @@ export function AdminDashboard() {
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
-  const load = async () => {
+  const load = async (silent = false) => {
     if (isPreviewMode) {
       setStats({
         total_customers: 12,
@@ -94,7 +94,7 @@ export function AdminDashboard() {
       setAlerts(SAMPLE_ALERTS);
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const [s, r, a] = await Promise.all([
@@ -106,15 +106,24 @@ export function AdminDashboard() {
       setRequests(r);
       setAlerts(a);
     } catch (err: any) {
-      setStats(null);
-      setError(err?.message || 'Unable to load Admin overview statistics.');
+      if (!silent) {
+        setStats(null);
+        setError(err?.message || 'Unable to load Admin overview statistics.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
+    load(false);
+    if (isPreviewMode) return;
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        load(true);
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
   }, [isPreviewMode]);
 
   const drainQueue = async () => {

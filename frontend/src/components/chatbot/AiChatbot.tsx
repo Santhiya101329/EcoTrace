@@ -159,7 +159,7 @@ export function AiChatbot() {
       };
       setMessages((prev) => [...prev, botMsg]);
 
-      if (viaVoice && speech.isSynthesisSupported && !res.error_type) {
+      if ((viaVoice || voiceMode) && speech.isSynthesisSupported && !res.error_type) {
         speech.speak(res.reply);
       }
     } catch (err: any) {
@@ -443,13 +443,14 @@ export function AiChatbot() {
             <button
               type="button"
               onClick={handleMicToggle}
+              disabled={loading && !speech.isListening}
               aria-label={speech.isListening ? 'Stop microphone' : 'Start voice input'}
               title={
                 speech.isRecognitionSupported
                   ? 'Speak your question'
                   : 'Browser speech recognition not supported'
               }
-              className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+              className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors disabled:opacity-50 ${
                 speech.isListening
                   ? 'bg-eco-danger text-white animate-pulse'
                   : 'bg-eco-bg text-eco-dark hover:bg-eco-lime/40'

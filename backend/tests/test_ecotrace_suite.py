@@ -1122,7 +1122,10 @@ def test_admin_filters_reject_guards_and_gemini_normalization(client, db, seeded
         == 409
     )
 
-    # Gemini blanks/oversized rejected cleanly; 404 model falls back cleanly + history normalized
+    # Gemini blanks/oversized rejected cleanly; dynamic ListModels fallback selects active model + normalizes history
+    from app.services import gemini_service as gem_mod
+
+    gem_mod._MODEL_CACHE.update({"model": None, "candidates": [], "expires_at": None})
     rate_limiter.reset()
     assert client.post("/api/ai/chat", json={"message": "   ", "language": "en"}).status_code == 422
     assert client.post("/api/ai/chat", json={"message": "x" * 1001, "language": "en"}).status_code == 422
@@ -1140,13 +1143,32 @@ def test_admin_filters_reject_guards_and_gemini_normalization(client, db, seeded
         def json(self):
             return self._data
 
-    async def fake_post(self, url, params=None, json=None):
-        captured_calls.append((url, json))
-        if "gemini-2.0-flash" in url:
-            return RespMock(404, {"error": {"message": "Model not found"}})
-        return RespMock(200, {"candidates": [{"content": {"parts": [{"text": "EcoTrace assigns approved collectors via Haversine distance."}]}}]})
+    async def fake_get(self, url, headers=None, **kwargs):
+        assert headers and headers.get("x-goog-api-key") == "fake-gemini-key"
+        return RespMock(
+            200,
+            {
+                "models": [
+                    {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                    {"name": "models/gemini-live-active-flash", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            },
+        )
 
-    with patch("app.services.gemini_service.httpx.AsyncClient.post", new=fake_post):
+    async def fake_post(self, url, headers=None, params=None, json=None, **kwargs):
+        assert "key=" not in url
+        assert headers and headers.get("x-goog-api-key") == "fake-gemini-key"
+        captured_calls.append((url, json))
+        if "gemini-live-active-flash" not in url:
+            return RespMock(404, {"error": {"message": "Model not found"}})
+        return RespMock(
+            200,
+            {"candidates": [{"content": {"parts": [{"text": "EcoTrace assigns approved collectors via Haversine distance."}]}}]},
+        )
+
+    with patch("app.services.gemini_service.httpx.AsyncClient.get", new=fake_get), patch(
+        "app.services.gemini_service.httpx.AsyncClient.post", new=fake_post
+    ):
         chat_res = client.post(
             "/api/ai/chat",
             json={
@@ -1162,8 +1184,8 @@ def test_admin_filters_reject_guards_and_gemini_normalization(client, db, seeded
     assert chat_res.status_code == 200
     body = chat_res.json()
     assert body["provider"] == "gemini"
-    assert body["model"] == "gemini-2.5-flash"
-    assert len(captured_calls) == 2
+    assert body["model"] == "gemini-live-active-flash"
+    assert len(captured_calls) >= 2
     sent_contents = captured_calls[-1][1]["contents"]
     assert len(sent_contents) == 1
     assert sent_contents[0]["role"] == "user"
