@@ -59,7 +59,7 @@ async def validate_and_read_upload(
 
 
 def save_local_file(content: bytes, content_type: str, folder: str = "items") -> Tuple[str, str]:
-    safe_folder = "certs" if folder == "certs" else "items"
+    safe_folder = folder if folder in ("items", "certs", "evidence") else "items"
     ext = SAFE_EXTENSIONS.get(content_type, ".bin")
     filename = f"{secrets.token_hex(12)}{ext}"
     base_dir = Path(settings.local_upload_dir).resolve() / safe_folder
@@ -79,7 +79,7 @@ def extract_supabase_object_path(stored_ref: Optional[str]) -> Optional[str]:
     prefix = f"storage://{bucket}/"
     if stored_ref.startswith(prefix):
         return stored_ref[len(prefix):]
-    if stored_ref.startswith("items/") or stored_ref.startswith("certs/"):
+    if stored_ref.startswith(("items/", "certs/", "evidence/")):
         return stored_ref
     return None
 
@@ -103,7 +103,7 @@ async def save_upload_file(
     folder: str = "items",
 ) -> Tuple[str, str]:
     """Uploads to private Supabase Storage when configured; falls back to local disk for offline dev."""
-    safe_folder = "certs" if folder == "certs" else "items"
+    safe_folder = folder if folder in ("items", "certs", "evidence") else "items"
     ext = SAFE_EXTENSIONS.get(content_type, ".bin")
     filename = f"{secrets.token_hex(12)}{ext}"
 

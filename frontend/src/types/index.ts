@@ -48,6 +48,9 @@ export interface PickupRequestRecord {
   quantity: number;
   description?: string | null;
   photo_url?: string | null;
+  evidence_photo_url?: string | null;
+  gps_verified?: boolean;
+  collection_distance_meters?: number | null;
   address_line: string;
   city: string;
   postal_code?: string | null;
@@ -116,18 +119,13 @@ export interface AssignmentRecord {
   handover?: {
     id?: string | null;
     gps_verified: boolean;
-    otp_verified: boolean;
-    otp_status?: 'not_sent' | 'sent' | 'expired' | 'locked' | 'verified';
-    otp_attempts?: number;
-    max_attempts?: number;
-    attempts_remaining?: number;
-    otp_expires_at?: string | null;
-    otp_verified_at?: string | null;
-    resend_cooldown_remaining?: number;
-    customer_email_masked?: string | null;
+    verified_distance_meters?: number | null;
+    verified_accuracy_meters?: number | null;
+    evidence_photo_url?: string | null;
     customer_confirmed: boolean;
     collector_confirmed: boolean;
     actual_measured_weight_kg?: number | null;
+    completed_at?: string | null;
   } | null;
   pickup?: {
     id: string;

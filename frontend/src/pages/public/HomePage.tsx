@@ -33,7 +33,7 @@ export function HomePage() {
 
             <p className="text-base sm:text-lg text-white/80 max-w-xl leading-relaxed">
               Book responsible e-waste pickups in minutes. Every item is automatically validated,
-              verified with GPS + OTP handover, tracked by QR passport, and confirmed with an
+              verified with in-app collection proof and automatic GPS geofencing, tracked by QR passport, and confirmed with an
               authorized recycler certificate.
             </p>
 
@@ -63,7 +63,7 @@ export function HomePage() {
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-eco-lime" />
-                GPS geofenced + OTP handover
+                Photo proof + auto-GPS geofencing
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-eco-lime" />
@@ -91,7 +91,7 @@ export function HomePage() {
             {
               num: '02',
               title: 'Verified handover',
-              desc: 'Our rule-based engine auto-assigns a nearby collector. Handover completes only with GPS arrival check, 6-digit OTP, and confirmation.',
+              desc: 'Our rule-based engine auto-assigns a nearby collector. Handover completes only with in-app collection-proof photo and automatic GPS verification.',
               icon: <MapPin className="w-5 h-5 text-eco-primary" />,
             },
             {

@@ -133,7 +133,7 @@ def _derive_suggested_actions(message: str, role: str) -> List[AiSuggestedAction
     elif role == "collector":
         if any(w in msg for w in ["assigned", "pickup", "visit", "pending"]):
             actions.append(AiSuggestedAction(type="navigate", label="Open Assigned Pickups", target="/collector/assignments"))
-        if any(w in msg for w in ["trip", "gps", "otp", "handover"]):
+        if any(w in msg for w in ["trip", "gps", "photo", "proof", "handover", "collect"]):
             actions.append(AiSuggestedAction(type="navigate", label="Open Active Trip", target="/collector/trip"))
         if any(w in msg for w in ["sos", "safety", "emergency", "check-in"]):
             actions.append(AiSuggestedAction(type="navigate", label="Open Safety Center", target="/collector/safety"))
@@ -172,15 +172,15 @@ def _build_system_instruction(role: str, language: str, live_context: str) -> st
         f"{lang_rule}\n"
         "PLATFORM WORKFLOW KNOWLEDGE:\n"
         "- Lifecycle: Customer Request -> Automated Validation -> Smart Collector Assignment (Haversine distance & workload) -> "
-        "GPS Geofence Arrival & 6-Digit OTP Handover -> Unique QR Passport -> Authorized Recycler Receipt & Processing -> Admin-Verified Digital Certificate.\n"
+        "Collector In-App Collection-Proof Photo & Automatic GPS Geofence Verification -> Unique QR Passport -> Authorized Recycler Receipt & Processing -> Admin-Verified Digital Certificate.\n"
         "- Roles: Customers book e-waste pickups (laptops, smartphones, TVs, appliances, batteries, cables, etc.) and track QR passports. "
-        "Collectors accept/reject assignments, navigate via map pin, verify arrival inside geofence, validate OTP, and log safety check-ins or SOS (112 India emergency). "
+        "Collectors accept/reject assignments, navigate via map pin, capture collection-proof photos with automatic GPS verification to complete handover, and log safety check-ins or SOS (112 India emergency). "
         "Authorized Recyclers scan QR passports, record physical receipt/measured weight/processing notes, and upload certificates. "
         "Admins review requests, approve collectors/recyclers, manually reassign if needed, and exclusively verify recycling certificates.\n"
         "STRICT RULES:\n"
-        "1. Never invent pickup statuses, OTPs, weights, collector assignments, statistics, or certificates.\n"
+        "1. Never invent pickup statuses, weights, collector assignments, statistics, or certificates.\n"
         "2. Only cite account/pickup facts explicitly provided in LIVE_CONTEXT below; if missing, state clearly that data is unavailable or ask the user to sign in.\n"
-        "3. Never claim you can approve pickups, assign collectors, verify OTPs, change statuses, or verify certificates.\n"
+        "3. Never claim you can approve pickups, assign collectors, verify collection photos/GPS, change statuses, or verify certificates.\n"
         "4. Never guarantee emergency service response for SOS alerts; remind collectors they can call 112 in India for emergencies.\n"
         "5. Never ask customers for estimated weight during booking — weight is measured by collectors/recyclers.\n"
         "6. Keep answers helpful, accurate, and tailored to the user's role.\n"
@@ -467,7 +467,7 @@ async def generate_ai_reply(
             "role_context": role,
             "suggested_actions": [a.model_dump() for a in suggested_actions],
             "live_data_used": live_data_used,
-            "disclaimer": "AI cannot approve pickups, verify OTPs, change statuses, or guarantee emergency response.",
+            "disclaimer": "AI cannot approve pickups, verify collection proof, change statuses, or guarantee emergency response.",
             "error_type": None,
         }
 

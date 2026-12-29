@@ -15,6 +15,7 @@ from app.models.entities import (
     Certificate,
     CollectorProfile,
     Complaint,
+    Handover,
     Item,
     PickupRequest,
     PickupStatusHistory,
@@ -237,6 +238,12 @@ def admin_list_requests(
             if col_ids
             else {}
         )
+        handovers = (
+            db.query(Handover).filter(Handover.pickup_request_id.in_(pickup_ids)).all()
+            if pickup_ids
+            else []
+        )
+        handover_by_pickup = {as_str_id(h.pickup_request_id): h for h in handovers}
         out = []
         for p in rows:
             pid = as_str_id(p.id)
@@ -244,6 +251,7 @@ def admin_list_requests(
             cust = customers.get(cid)
             asg = asg_by_pickup.get(pid)
             col = collectors.get(as_str_id(asg.collector_id)) if asg else None
+            hnd = handover_by_pickup.get(pid)
             out.append(
                 {
                     "id": p.id,
@@ -258,6 +266,10 @@ def admin_list_requests(
                     "item_name": p.item_name,
                     "quantity": p.quantity,
                     "photo_url": p.photo_url,
+                    "evidence_photo_url": hnd.evidence_photo_url if hnd else None,
+                    "gps_verified": bool(hnd.gps_verified) if hnd else False,
+                    "collection_distance_meters": hnd.verified_distance_meters if hnd else None,
+                    "collection_accuracy_meters": hnd.verified_accuracy_meters if hnd else None,
                     "city": p.city,
                     "address_line": p.address_line,
                     "preferred_date": str(p.preferred_date),

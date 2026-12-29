@@ -92,7 +92,7 @@ export function CollectorDashboard() {
                 <div className="flex items-center gap-3">
                   <StatusBadge status={a.status} />
                   <Link to={`/collector/trip?assignmentId=${encodeURIComponent(a.id)}`}>
-                    <Button size="sm" variant="outline">Open trip / Send OTP</Button>
+                    <Button size="sm" variant="outline">Capture Collection Proof</Button>
                   </Link>
                 </div>
               </div>

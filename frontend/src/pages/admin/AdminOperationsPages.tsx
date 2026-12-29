@@ -140,10 +140,12 @@ export function AdminRequestsPage() {
     load(1, '', '', '', '');
   };
 
-  const viewPhoto = async (pickupId: string) => {
+  const viewPhoto = async (pickupId: string, kind: 'item' | 'evidence' = 'item') => {
     setError(null);
     try {
-      const res = await apiRequest<{ signed_url: string }>(`/files/signed-url?pickup_id=${encodeURIComponent(pickupId)}`);
+      const res = await apiRequest<{ signed_url: string }>(
+        `/files/signed-url?pickup_id=${encodeURIComponent(pickupId)}&kind=${kind}`
+      );
       setPhotoPreviewUrl(res.signed_url);
     } catch (err: any) {
       setError(err?.message || 'Could not load private photo.');
@@ -351,7 +353,10 @@ export function AdminRequestsPage() {
                         <Button size="sm" variant="outline" onClick={() => viewHistory(r.id)}>History</Button>
                       )}
                       {r.photo_url && !isPreviewMode && (
-                        <Button size="sm" variant="outline" onClick={() => viewPhoto(r.id)}>Photo</Button>
+                        <Button size="sm" variant="outline" onClick={() => viewPhoto(r.id, 'item')}>Photo</Button>
+                      )}
+                      {r.evidence_photo_url && !isPreviewMode && (
+                        <Button size="sm" variant="outline" onClick={() => viewPhoto(r.id, 'evidence')}>Proof</Button>
                       )}
                       {['approved', 'assignment_failed', 'assigned'].includes(r.status) && !isPreviewMode && (
                         <Button

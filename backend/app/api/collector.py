@@ -1,6 +1,8 @@
-"""Collector assignment, active trip GPS tracking, geofence arrival, and handover completion routes."""
+"""Collector assignment, active trip GPS tracking, and photo + auto-GPS collection proof routes."""
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException
+import math
+from typing import Optional
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import require_roles
@@ -24,7 +26,7 @@ from app.schemas.operations import (
 )
 from app.services.assignment_engine import auto_assign_collector
 from app.services.notification_service import create_notification
-from app.services.otp_service import compute_otp_state
+from app.services.storage_service import save_upload_file, validate_and_read_upload
 from app.utils.geo import build_google_maps_url, haversine_meters
 
 router = APIRouter(tags=["Collector & Trips"])
@@ -64,19 +66,11 @@ def list_collector_assignments(
         str(h.pickup_request_id): h
         for h in db.query(Handover).filter(Handover.pickup_request_id.in_(pickup_ids)).all()
     }
-    cust_ids = {p.customer_id for p in pickups_by_id.values() if p.customer_id}
-    customers_by_id = (
-        {str(u.id): u for u in db.query(User).filter(User.id.in_(cust_ids)).all()}
-        if cust_ids
-        else {}
-    )
 
     results = []
     for a in assignments:
         pickup = pickups_by_id.get(str(a.pickup_request_id))
         handover = handovers_by_pickup.get(str(a.pickup_request_id))
-        cust = customers_by_id.get(str(pickup.customer_id)) if pickup else None
-        otp_state = compute_otp_state(handover, customer_email=cust.email if cust else None)
         results.append(
             {
                 "id": a.id,
@@ -96,10 +90,13 @@ def list_collector_assignments(
                 "handover": {
                     "id": handover.id if handover else None,
                     "gps_verified": handover.gps_verified if handover else False,
+                    "verified_distance_meters": handover.verified_distance_meters if handover else None,
+                    "verified_accuracy_meters": handover.verified_accuracy_meters if handover else None,
+                    "evidence_photo_url": handover.evidence_photo_url if handover else None,
                     "customer_confirmed": handover.customer_confirmed if handover else False,
                     "collector_confirmed": handover.collector_confirmed if handover else False,
                     "actual_measured_weight_kg": handover.actual_measured_weight_kg if handover else None,
-                    **otp_state,
+                    "completed_at": handover.completed_at if handover else None,
                 },
                 "pickup": {
                     "id": pickup.id,
@@ -307,27 +304,30 @@ def update_trip_location(
     }
 
 
-@router.post("/assignments/{assignment_id}/arrived")
-def mark_arrived(
-    assignment_id: str,
-    payload: LocationUpdateRequest,
-    current_user: User = Depends(require_roles("collector")),
-    db: Session = Depends(get_db),
-):
-    assignment = _get_owned_assignment(db, assignment_id, current_user)
-    if assignment.status not in ("on_the_way", "arrived") or not assignment.is_active:
-        raise HTTPException(status_code=409, detail="Trip must be active ('on_the_way') to verify arrival.")
+def _validate_geofence(
+    *,
+    collector_lat: float,
+    collector_lng: float,
+    accuracy_meters: float,
+    pickup_lat: float,
+    pickup_lng: float,
+) -> float:
+    if not (
+        math.isfinite(collector_lat)
+        and math.isfinite(collector_lng)
+        and math.isfinite(accuracy_meters)
+        and -90.0 <= collector_lat <= 90.0
+        and -180.0 <= collector_lng <= 180.0
+        and 0.0 <= accuracy_meters <= 5000.0
+    ):
+        raise HTTPException(status_code=400, detail="Invalid GPS coordinates or accuracy reading.")
 
-    pickup = db.query(PickupRequest).filter(PickupRequest.id == assignment.pickup_request_id).first()
-    if not pickup:
-        raise HTTPException(status_code=404, detail="Pickup request not found.")
-
-    dist_m = haversine_meters(payload.latitude, payload.longitude, pickup.latitude, pickup.longitude)
-    if payload.accuracy_meters > settings.max_gps_accuracy_meters:
+    dist_m = haversine_meters(collector_lat, collector_lng, pickup_lat, pickup_lng)
+    if accuracy_meters > settings.max_gps_accuracy_meters:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"GPS accuracy ({payload.accuracy_meters:.0f}m) is too low. "
+                f"GPS accuracy ({accuracy_meters:.0f}m) is too low. "
                 f"Maximum allowed is {settings.max_gps_accuracy_meters:.0f}m."
             ),
         )
@@ -339,95 +339,39 @@ def mark_arrived(
                 f"(required <= {settings.geofence_radius_meters:.0f}m)."
             ),
         )
-
-    now = datetime.now(timezone.utc)
-    assignment.status = "arrived"
-    assignment.arrived_at = now
-
-    db.add(
-        TripLocation(
-            assignment_id=assignment.id,
-            collector_id=current_user.id,
-            latitude=payload.latitude,
-            longitude=payload.longitude,
-            accuracy_meters=payload.accuracy_meters,
-            distance_to_pickup_meters=round(dist_m, 2),
-            within_geofence=True,
-        )
-    )
-
-    handover = db.query(Handover).filter(Handover.pickup_request_id == pickup.id).first()
-    if handover:
-        handover.gps_verified = True
-        handover.verified_distance_meters = round(dist_m, 2)
-        handover.verified_accuracy_meters = payload.accuracy_meters
-    else:
-        # Placeholder row until OTP is generated (invalid dummy hash cannot match any 6-digit OTP)
-        handover = Handover(
-            pickup_request_id=pickup.id,
-            assignment_id=assignment.id,
-            otp_hash="PENDING_GENERATION",
-            otp_expires_at=now,
-            gps_verified=True,
-            verified_distance_meters=round(dist_m, 2),
-            verified_accuracy_meters=payload.accuracy_meters,
-        )
-        db.add(handover)
-
-    record_audit_log(
-        db,
-        actor_id=current_user.id,
-        actor_role=current_user.role,
-        action="gps_arrival_verified",
-        entity_type="assignment",
-        entity_id=assignment.id,
-        details={"distance_meters": round(dist_m, 2), "accuracy_meters": payload.accuracy_meters},
-    )
-    db.commit()
-    db.refresh(handover)
-    return {
-        "assignment_id": assignment.id,
-        "handover_id": handover.id,
-        "status": "arrived",
-        "gps_verified": True,
-        "distance_meters": round(dist_m, 2),
-    }
+    return dist_m
 
 
-@router.post("/assignments/{assignment_id}/complete")
-def complete_assignment(
-    assignment_id: str,
-    payload: HandoverCompleteRequest,
-    current_user: User = Depends(require_roles("collector")),
-    db: Session = Depends(get_db),
+def _finalize_collection(
+    *,
+    db: Session,
+    assignment: Assignment,
+    pickup: PickupRequest,
+    handover: Handover,
+    current_user: User,
+    actual_measured_weight_kg: Optional[float],
+    dist_m: float,
+    accuracy_meters: float,
 ):
-    assignment = _get_owned_assignment(db, assignment_id, current_user)
-    pickup = db.query(PickupRequest).filter(PickupRequest.id == assignment.pickup_request_id).first()
-    if not pickup:
-        raise HTTPException(status_code=404, detail="Pickup request not found.")
-
-    handover = db.query(Handover).filter(Handover.pickup_request_id == pickup.id).first()
-    if not handover or not handover.otp_verified:
-        raise HTTPException(status_code=400, detail="Customer OTP must be verified before completion.")
-    if not (payload.customer_confirmed and payload.collector_confirmed):
-        raise HTTPException(status_code=400, detail="Both customer and collector handover confirmations are required.")
-
     now = datetime.now(timezone.utc)
-    handover.customer_confirmed = True
+    handover.gps_verified = True
+    handover.verified_distance_meters = round(dist_m, 2)
+    handover.verified_accuracy_meters = accuracy_meters
     handover.collector_confirmed = True
+    handover.customer_confirmed = True
     handover.completed_at = now
-    if payload.evidence_photo_url:
-        handover.evidence_photo_url = payload.evidence_photo_url
-    if payload.actual_measured_weight_kg is not None:
-        handover.actual_measured_weight_kg = payload.actual_measured_weight_kg
+
+    if actual_measured_weight_kg is not None:
+        if not math.isfinite(actual_measured_weight_kg) or actual_measured_weight_kg <= 0 or actual_measured_weight_kg > 5000:
+            raise HTTPException(status_code=400, detail="Measured weight must be between 0.01 and 5000 kg.")
+        handover.actual_measured_weight_kg = actual_measured_weight_kg
         handover.weight_status = "unverified"
-        pickup.actual_measured_weight_kg = payload.actual_measured_weight_kg
+        pickup.actual_measured_weight_kg = actual_measured_weight_kg
         pickup.weight_verification_status = "unverified"
         for item in pickup.items:
-            item.actual_weight_kg = payload.actual_measured_weight_kg
+            item.actual_weight_kg = actual_measured_weight_kg
             item.weight_verified = False
 
-    # Assign an authorized recycler in the same city automatically if none assigned yet
     if not pickup.assigned_recycler_id:
         recycler = (
             db.query(RecyclerProfile)
@@ -449,13 +393,13 @@ def complete_assignment(
 
     assignment.status = "completed"
     assignment.is_active = False
+    assignment.arrived_at = assignment.arrived_at or now
     assignment.completed_at = now
 
     profile = db.query(CollectorProfile).filter(CollectorProfile.user_id == current_user.id).first()
     if profile and profile.active_workload > 0:
         profile.active_workload -= 1
 
-    gps_label = "verified" if handover.gps_verified else "not recorded"
     record_status_change(
         db,
         pickup_request_id=pickup.id,
@@ -463,37 +407,182 @@ def complete_assignment(
         to_status="collected",
         changed_by=current_user.id,
         actor_role=current_user.role,
-        reason=f"Handover completed using verified customer Email OTP (GPS geofence: {gps_label}).",
-        metadata={"actual_measured_weight_kg": payload.actual_measured_weight_kg, "gps_verified": handover.gps_verified},
+        reason=(
+            f"Collection completed with in-app photo proof and automatic GPS verification "
+            f"({round(dist_m, 1)}m from pickup pin, ±{accuracy_meters:.0f}m accuracy)."
+        ),
+        metadata={
+            "actual_measured_weight_kg": actual_measured_weight_kg,
+            "distance_meters": round(dist_m, 2),
+            "accuracy_meters": accuracy_meters,
+            "evidence_photo_url": handover.evidence_photo_url,
+        },
     )
     record_audit_log(
         db,
         actor_id=current_user.id,
         actor_role=current_user.role,
-        action="handover_completed",
+        action="collection_proof_completed",
         entity_type="pickup_request",
         entity_id=pickup.id,
         details={
-            "weight_kg": payload.actual_measured_weight_kg,
+            "assignment_id": str(assignment.id),
+            "evidence_photo_url": handover.evidence_photo_url,
+            "distance_meters": round(dist_m, 2),
+            "accuracy_meters": accuracy_meters,
+            "weight_kg": actual_measured_weight_kg,
             "weight_status": pickup.weight_verification_status,
-            "otp_verified": handover.otp_verified,
-            "gps_verified": handover.gps_verified,
         },
     )
     create_notification(
         db,
         user_id=pickup.customer_id,
-        title=f"Pickup collected: {pickup.request_code}",
-        body="Your e-waste handover is verified. Track it to the authorized recycler using your QR passport.",
+        title=f"E-waste collected: {pickup.request_code}",
+        body="Your collector completed pickup with photo proof and GPS verification. Track it to the authorized recycler via QR passport.",
         notification_type="status_update",
         related_entity_type="pickup_request",
         related_entity_id=pickup.id,
+    )
+
+
+@router.post("/assignments/{assignment_id}/collect-proof")
+async def complete_collection_with_proof(
+    assignment_id: str,
+    file: UploadFile = File(...),
+    latitude: float = Form(...),
+    longitude: float = Form(...),
+    accuracy_meters: float = Form(...),
+    actual_measured_weight_kg: Optional[float] = Form(default=None),
+    current_user: User = Depends(require_roles("collector")),
+    db: Session = Depends(get_db),
+):
+    """Completes e-waste collection ONLY after validating BOTH:
+    1) collector's automatic GPS location against the customer's pickup geofence & accuracy limit
+    2) uploaded collection-proof photo (MIME + magic bytes + private storage)
+    """
+    assignment = _get_owned_assignment(db, assignment_id, current_user)
+    if not assignment.is_active or assignment.status in ("completed", "cancelled", "rejected", "timed_out"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot complete collection for assignment in status '{assignment.status}'.",
+        )
+
+    pickup = db.query(PickupRequest).filter(PickupRequest.id == assignment.pickup_request_id).first()
+    if not pickup:
+        raise HTTPException(status_code=404, detail="Pickup request not found.")
+    if pickup.status in ("collected", "received", "processed", "cancelled", "rejected"):
+        raise HTTPException(status_code=409, detail=f"Pickup is already in status '{pickup.status}'.")
+
+    dist_m = _validate_geofence(
+        collector_lat=latitude,
+        collector_lng=longitude,
+        accuracy_meters=accuracy_meters,
+        pickup_lat=pickup.latitude,
+        pickup_lng=pickup.longitude,
+    )
+
+    content, content_type = await validate_and_read_upload(file, allow_pdf=False)
+    stored_ref, _saved_name = await save_upload_file(content, content_type, folder="evidence")
+
+    now = datetime.now(timezone.utc)
+    db.add(
+        TripLocation(
+            assignment_id=assignment.id,
+            collector_id=current_user.id,
+            latitude=latitude,
+            longitude=longitude,
+            accuracy_meters=accuracy_meters,
+            distance_to_pickup_meters=round(dist_m, 2),
+            within_geofence=True,
+        )
+    )
+    profile = db.query(CollectorProfile).filter(CollectorProfile.user_id == current_user.id).first()
+    if profile:
+        profile.current_latitude = latitude
+        profile.current_longitude = longitude
+        profile.last_location_at = now
+
+    handover = db.query(Handover).filter(Handover.pickup_request_id == pickup.id).first()
+    if not handover:
+        handover = Handover(
+            pickup_request_id=pickup.id,
+            assignment_id=assignment.id,
+            otp_hash="PHOTO_GPS_PROOF",
+            otp_expires_at=now,
+            otp_verified=False,
+            evidence_photo_url=stored_ref,
+        )
+        db.add(handover)
+        db.flush()
+    else:
+        handover.assignment_id = assignment.id
+        handover.otp_hash = "PHOTO_GPS_PROOF"
+        handover.evidence_photo_url = stored_ref
+
+    _finalize_collection(
+        db=db,
+        assignment=assignment,
+        pickup=pickup,
+        handover=handover,
+        current_user=current_user,
+        actual_measured_weight_kg=actual_measured_weight_kg,
+        dist_m=dist_m,
+        accuracy_meters=accuracy_meters,
+    )
+    db.commit()
+
+    return {
+        "pickup_id": pickup.id,
+        "assignment_id": assignment.id,
+        "status": "collected",
+        "message": "E-waste collection completed successfully",
+        "gps_verified": True,
+        "distance_meters": round(dist_m, 2),
+        "accuracy_meters": accuracy_meters,
+        "evidence_photo_url": stored_ref,
+        "assigned_recycler_id": pickup.assigned_recycler_id,
+    }
+
+
+@router.post("/assignments/{assignment_id}/complete")
+def complete_assignment(
+    assignment_id: str,
+    payload: HandoverCompleteRequest,
+    current_user: User = Depends(require_roles("collector")),
+    db: Session = Depends(get_db),
+):
+    """Completes an assignment ONLY if valid photo + GPS proof already exist (no bypass)."""
+    assignment = _get_owned_assignment(db, assignment_id, current_user)
+    pickup = db.query(PickupRequest).filter(PickupRequest.id == assignment.pickup_request_id).first()
+    if not pickup:
+        raise HTTPException(status_code=404, detail="Pickup request not found.")
+
+    handover = db.query(Handover).filter(Handover.pickup_request_id == pickup.id).first()
+    if not handover or not handover.gps_verified or not (handover.evidence_photo_url or payload.evidence_photo_url):
+        raise HTTPException(
+            status_code=400,
+            detail="Collection-proof photo and automatic GPS verification are required to complete collection.",
+        )
+
+    if payload.evidence_photo_url and not handover.evidence_photo_url:
+        handover.evidence_photo_url = payload.evidence_photo_url
+
+    _finalize_collection(
+        db=db,
+        assignment=assignment,
+        pickup=pickup,
+        handover=handover,
+        current_user=current_user,
+        actual_measured_weight_kg=payload.actual_measured_weight_kg,
+        dist_m=handover.verified_distance_meters or 0.0,
+        accuracy_meters=handover.verified_accuracy_meters or 0.0,
     )
     db.commit()
 
     return {
         "pickup_id": pickup.id,
         "status": "collected",
+        "message": "E-waste collection completed successfully",
         "assigned_recycler_id": pickup.assigned_recycler_id,
         "actual_measured_weight_kg": pickup.actual_measured_weight_kg,
         "weight_verification_status": pickup.weight_verification_status,

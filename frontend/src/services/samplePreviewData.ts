@@ -124,9 +124,6 @@ export const SAMPLE_ASSIGNMENTS: AssignmentRecord[] = [
     handover: {
       id: 'hnd-smp-1',
       gps_verified: false,
-      otp_verified: false,
-      otp_status: 'not_sent',
-      customer_email_masked: 'a****a@example.com',
       customer_confirmed: false,
       collector_confirmed: false,
     },

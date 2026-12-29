@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.core.rls import system_task_db
-from app.models.entities import Assignment, Item, PickupRequest, PickupStatusHistory, RequestValidationResult, User
+from app.models.entities import Assignment, Handover, Item, PickupRequest, PickupStatusHistory, RequestValidationResult, User
 from app.repositories.audit_repo import record_audit_log, record_status_change
 from app.schemas.pickup import (
     PickupCancelRequest,
@@ -154,11 +154,29 @@ def list_pickups(
             )
         query = query.filter(PickupRequest.assigned_recycler_id == current_user.recycler_profile.id)
 
+    def _serialize_pickups(rows: list[PickupRequest]) -> list[dict]:
+        if not rows:
+            return []
+        pids = [p.id for p in rows]
+        hmap = {
+            str(h.pickup_request_id): h
+            for h in db.query(Handover).filter(Handover.pickup_request_id.in_(pids)).all()
+        }
+        items_out = []
+        for p in rows:
+            data = PickupResponse.model_validate(p).model_dump()
+            h = hmap.get(str(p.id))
+            data["evidence_photo_url"] = h.evidence_photo_url if h else None
+            data["gps_verified"] = bool(h.gps_verified) if h else False
+            data["collection_distance_meters"] = h.verified_distance_meters if h else None
+            items_out.append(data)
+        return items_out
+
     ordered = query.order_by(PickupRequest.created_at.desc())
     if paginated:
         rows, total_records, total_pages = paginate_query(ordered, page=page, page_size=page_size)
         return {
-            "items": [PickupResponse.model_validate(p).model_dump() for p in rows],
+            "items": _serialize_pickups(rows),
             "page": page,
             "page_size": page_size,
             "total_records": total_records,
@@ -168,7 +186,7 @@ def list_pickups(
     eff_limit = limit if limit is not None else 50
     eff_offset = offset if offset is not None else (page - 1) * page_size
     pickups = ordered.offset(eff_offset).limit(eff_limit).all()
-    return [PickupResponse.model_validate(p) for p in pickups]
+    return _serialize_pickups(pickups)
 
 
 @router.get("/{pickup_id}")

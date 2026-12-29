@@ -55,13 +55,13 @@ export function MyItemsPage() {
     loadPickups(1);
   }, [isPreviewMode]);
 
-  const handleViewPhoto = async (pickupId: string) => {
+  const handleViewPhoto = async (pickupId: string, kind: 'item' | 'evidence' = 'item') => {
     try {
       const res = await apiRequest<{ signed_url: string }>(
-        `/files/signed-url?pickup_id=${encodeURIComponent(pickupId)}`
+        `/files/signed-url?pickup_id=${encodeURIComponent(pickupId)}&kind=${kind}`
       );
       if (res.signed_url) {
-        setSignedPhotos((prev) => ({ ...prev, [pickupId]: res.signed_url }));
+        setSignedPhotos((prev) => ({ ...prev, [`${pickupId}:${kind}`]: res.signed_url }));
       }
     } catch (err: any) {
       setError(err?.message || 'Unable to load private photo URL.');
@@ -144,9 +144,15 @@ export function MyItemsPage() {
                     <Button size="sm" variant="outline">View public passport</Button>
                   </Link>
                   {p.photo_url && !isPreviewMode && (
-                    <Button size="sm" variant="outline" onClick={() => handleViewPhoto(p.id)}>
+                    <Button size="sm" variant="outline" onClick={() => handleViewPhoto(p.id, 'item')}>
                       <ImageIcon className="w-3.5 h-3.5" />
-                      Photo
+                      Item Photo
+                    </Button>
+                  )}
+                  {p.evidence_photo_url && !isPreviewMode && (
+                    <Button size="sm" variant="outline" onClick={() => handleViewPhoto(p.id, 'evidence')}>
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      Collection Proof
                     </Button>
                   )}
                   {CANCELLABLE_STATUSES.includes(p.status) && (
@@ -159,14 +165,27 @@ export function MyItemsPage() {
 
                 {['assigned', 'on_the_way'].includes(p.status) && (
                   <p className="text-xs font-medium text-eco-dark bg-[#E5F7ED] border border-[#B7E4CC] rounded-[10px] p-2.5">
-                    Handover OTP: Your assigned collector will click <strong>Send OTP</strong> at handover to email a 6-digit code to your registered email address. Share that code with the collector during physical handover.
+                    Handover verification: Your assigned collector will capture an in-app collection-proof photo with automatic GPS verification at your pickup location.
                   </p>
                 )}
 
-                {signedPhotos[p.id] && (
+                {p.gps_verified && (
+                  <p className="text-xs font-medium text-eco-primary bg-[#E5F7ED] border border-[#B7E4CC] rounded-[10px] p-2.5">
+                    GPS + photo proof verified{p.collection_distance_meters != null ? ` (${p.collection_distance_meters}m from pickup pin)` : ''}.
+                  </p>
+                )}
+
+                {signedPhotos[`${p.id}:item`] && (
                   <img
-                    src={signedPhotos[p.id]}
+                    src={signedPhotos[`${p.id}:item`]}
                     alt={`${p.item_name} uploaded photo`}
+                    className="w-full max-h-40 object-cover rounded-[12px] border border-eco-border"
+                  />
+                )}
+                {signedPhotos[`${p.id}:evidence`] && (
+                  <img
+                    src={signedPhotos[`${p.id}:evidence`]}
+                    alt={`${p.item_name} collection proof`}
                     className="w-full max-h-40 object-cover rounded-[12px] border border-eco-border"
                   />
                 )}

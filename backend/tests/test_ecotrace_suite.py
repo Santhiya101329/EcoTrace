@@ -128,68 +128,49 @@ def test_full_end_to_end_handover_passport_and_certificate(client, db, seeded_ac
     assert client.post(f"/api/assignments/{asg_id}/accept", headers=hdr_col1).status_code == 200
     assert client.post(f"/api/assignments/{asg_id}/start-trip", headers=hdr_col1).status_code == 200
 
-    # 3. Outside geofence MUST fail
+    # 3. Removed OTP & separate arrival routes return 404; outside geofence / bad image / spoofed MIME rejected
+    img = Image.new("RGB", (64, 64), color=(15, 122, 79))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    valid_png = buf.getvalue()
+
+    assert client.post(f"/api/assignments/{asg_id}/arrived", json={"latitude": 13.0419, "longitude": 80.2519, "accuracy_meters": 10}, headers=hdr_col1).status_code == 404
+    assert client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1).status_code == 404
+
     far = client.post(
-        f"/api/assignments/{asg_id}/arrived",
-        json={"latitude": 13.2000, "longitude": 80.2518, "accuracy_meters": 15},
+        f"/api/assignments/{asg_id}/collect-proof",
+        data={"latitude": "13.2000", "longitude": "80.2518", "accuracy_meters": "15"},
+        files={"file": ("proof.png", valid_png, "image/png")},
         headers=hdr_col1,
     )
     assert far.status_code == 400
+    assert "outside geofence" in far.json()["detail"].lower()
 
-    # 4. Inside geofence succeeds
-    near = client.post(
-        f"/api/assignments/{asg_id}/arrived",
-        json={"latitude": 13.0419, "longitude": 80.2519, "accuracy_meters": 12},
+    # Low accuracy GPS rejected (400)
+    low_acc = client.post(
+        f"/api/assignments/{asg_id}/collect-proof",
+        data={"latitude": "13.0419", "longitude": "80.2519", "accuracy_meters": "250"},
+        files={"file": ("proof.png", valid_png, "image/png")},
         headers=hdr_col1,
     )
-    assert near.status_code == 200
-    handover_id = near.json()["handover_id"]
+    assert low_acc.status_code == 400
 
-    # 5. Customer CANNOT initiate OTP (403); assigned Collector sends OTP via Email (never exposed in API response)
-    assert client.post(f"/api/handovers/{handover_id}/generate-otp", headers=hdr_cust).status_code == 403
-    sent_otps = []
+    # Complete endpoint without photo+GPS proof MUST fail (400)
+    assert client.post(f"/api/assignments/{asg_id}/complete", json={"collector_confirmed": True, "customer_confirmed": True}, headers=hdr_col1).status_code == 400
 
-    def fake_send_otp(**kwargs):
-        sent_otps.append(kwargs["otp_code"])
-        return ("smtp", "c***1@test.dev")
-
-    with patch("app.api.verification.send_otp_email", side_effect=fake_send_otp):
-        otp_res = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
-    assert otp_res.status_code == 200
-    assert "otp" not in otp_res.json()
-    assert otp_res.json()["otp_status"] == "sent"
-    otp = sent_otps[-1]
-    assert len(otp) == 6
-
-    # 6. Wrong OTP rejected
-    bad_otp = client.post(
-        f"/api/handovers/{handover_id}/verify-otp",
-        json={"otp": "000000" if otp != "000000" else "999999"},
-        headers=hdr_col1,
-    )
-    assert bad_otp.status_code == 400
-
-    # 7. Expired OTP rejected
-    h_row = db.query(Handover).filter(Handover.id == handover_id).first()
-    h_row.otp_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-    db.commit()
-    exp_otp = client.post(f"/api/handovers/{handover_id}/verify-otp", json={"otp": otp}, headers=hdr_col1)
-    assert exp_otp.status_code == 400
-
-    # Reset expiry & verify valid OTP
-    h_row.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
-    db.commit()
-    ok_otp = client.post(f"/api/handovers/{handover_id}/verify-otp", json={"otp": otp}, headers=hdr_col1)
-    assert ok_otp.status_code == 200
-
-    # 8. Complete handover with actual measured weight
+    # 4. Inside geofence + valid in-app photo proof completes collection cleanly
     done = client.post(
-        f"/api/assignments/{asg_id}/complete",
-        json={"collector_confirmed": True, "customer_confirmed": True, "actual_measured_weight_kg": 2.4},
+        f"/api/assignments/{asg_id}/collect-proof",
+        data={"latitude": "13.0419", "longitude": "80.2519", "accuracy_meters": "12", "actual_measured_weight_kg": "2.4"},
+        files={"file": ("proof.png", valid_png, "image/png")},
         headers=hdr_col1,
     )
     assert done.status_code == 200
-    assert done.json()["status"] == "collected"
+    done_json = done.json()
+    assert done_json["status"] == "collected"
+    assert done_json["message"] == "E-waste collection completed successfully"
+    assert done_json["gps_verified"] is True
+    assert done_json["evidence_photo_url"].startswith("/uploads/evidence/")
 
     # 9. Public QR passport never leaks private address/email
     passport = client.get(f"/api/passports/{qr_id}").json()
@@ -549,24 +530,16 @@ def test_pagination_admin_user_patch_and_customer_impact_isolation(client, db, s
     target_asg = next(a for a in asgs if a["pickup_request_id"] == created_ids[0]["id"])
     client.post(f"/api/assignments/{target_asg['id']}/accept", headers=hdr_col1)
     client.post(f"/api/assignments/{target_asg['id']}/start-trip", headers=hdr_col1)
-    arr = client.post(
-        f"/api/assignments/{target_asg['id']}/arrived",
-        json={"latitude": 13.0418, "longitude": 80.2518, "accuracy_meters": 10},
-        headers=hdr_col1,
-    ).json()
-    captured_otp = []
-    with patch(
-        "app.api.verification.send_otp_email",
-        side_effect=lambda **kw: (captured_otp.append(kw["otp_code"]) or ("smtp", "c***1@test.dev")),
-    ):
-        send_res = client.post(f"/api/assignments/{target_asg['id']}/send-otp", headers=hdr_col1)
-        assert send_res.status_code == 200
-    client.post(f"/api/handovers/{arr['handover_id']}/verify-otp", json={"otp": captured_otp[-1]}, headers=hdr_col1)
-    client.post(
-        f"/api/assignments/{target_asg['id']}/complete",
-        json={"collector_confirmed": True, "customer_confirmed": True, "actual_measured_weight_kg": 2.0},
+    img = Image.new("RGB", (48, 48), color=(15, 122, 79))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    done_proof = client.post(
+        f"/api/assignments/{target_asg['id']}/collect-proof",
+        data={"latitude": "13.0418", "longitude": "80.2518", "accuracy_meters": "10", "actual_measured_weight_kg": "2.0"},
+        files={"file": ("proof2.png", buf.getvalue(), "image/png")},
         headers=hdr_col1,
     )
+    assert done_proof.status_code == 200
     item_id = created_ids[0]["items"][0]["id"]
     client.post(
         f"/api/recycler/records/{item_id}/receive",
@@ -1208,144 +1181,119 @@ def test_admin_filters_reject_guards_and_gemini_normalization(client, db, seeded
     assert sent_contents[0]["role"] == "user"
 
 
-def test_collector_initiated_email_otp_workflow_security_and_states(client, db, seeded_actors, monkeypatch):
-    from datetime import datetime, timedelta, timezone
-    from app.core.config import settings
-    from app.core.rate_limit import rate_limiter
-    from app.models.entities import Handover, Notification
+def test_collection_proof_photo_and_auto_gps_geofence_workflow(client, db, seeded_actors):
+    from app.models.entities import AuditLog, Handover, Notification, PickupRequest, TripLocation
 
-    rate_limiter.reset()
     hdr_cust = seeded_actors["headers"]["customer"]
     hdr_col1 = seeded_actors["headers"]["collector1"]
     hdr_col2 = seeded_actors["headers"]["collector2"]
     hdr_admin = seeded_actors["headers"]["admin"]
     tomorrow = seeded_actors["tomorrow"]
 
-    # 1. Customer books pickup -> auto-assigned to collector1; note GPS arrival is NEVER invoked!
-    created = client.post("/api/pickups", json=_sample_pickup(tomorrow, item_name="OtpTestLaptop"), headers=hdr_cust).json()
-    pickup_id = created["id"]
-    asgs = client.get("/api/collector/assignments", headers=hdr_col1).json()
-    asg = next(a for a in asgs if a["pickup_request_id"] == pickup_id)
-    asg_id = asg["id"]
-    assert asg["handover"]["otp_status"] == "not_sent"
-    assert asg["handover"]["gps_verified"] is False
+    # Create valid in-memory PNG proof
+    img = Image.new("RGB", (64, 64), color=(11, 46, 34))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    valid_png = buf.getvalue()
 
-    # 2. Verify-otp fails cleanly before OTP is sent
-    pre_verify = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": "123456"}, headers=hdr_col1)
-    assert pre_verify.status_code == 400
-    assert "no otp has been sent" in pre_verify.json()["detail"].lower()
+    # 1. Legacy OTP & arrival endpoints are completely removed (404)
+    assert client.post("/api/handovers/demo/generate-otp", headers=hdr_cust).status_code == 404
+    assert client.post("/api/handovers/demo/verify-otp", json={"otp": "123456"}, headers=hdr_col1).status_code == 404
+    assert client.post("/api/assignments/demo/send-otp", headers=hdr_col1).status_code == 404
+    assert client.post("/api/assignments/demo/arrived", json={"latitude": 13.0, "longitude": 80.2, "accuracy_meters": 10}, headers=hdr_col1).status_code == 404
 
-    # 3. STRICT AUTH: Customer, unassigned collector2, and Admin CANNOT send or verify OTP (403)
-    assert client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_cust).status_code == 403
-    assert client.post(f"/api/handovers/{asg_id}/generate-otp", headers=hdr_cust).status_code == 403
-    assert client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col2).status_code == 403
-    assert client.post(f"/api/handovers/{asg_id}/generate-otp", headers=hdr_admin).status_code == 403
+    # 2. Customer creates pickup requiring manual admin approval ("needs_review"), Admin approves & auto-assigns collector1
+    pk_res = client.post(
+        "/api/pickups",
+        json=_sample_pickup(tomorrow, item_name="Smart TV 4K", category="Laptop"),
+        headers=hdr_cust,
+    )
+    assert pk_res.status_code == 201
+    pickup_id = pk_res.json()["id"]
+    assert pk_res.json()["status"] == "needs_review"
 
-    # 4. When email provider is unconfigured -> HTTP 503 with clear error (NO fake "sent" & NO active hash)
-    monkeypatch.setattr(settings, "smtp_host", "")
-    monkeypatch.setattr(settings, "smtp_username", "")
-    monkeypatch.setattr(settings, "smtp_password", "")
-    monkeypatch.setattr(settings, "resend_api_key", "")
-    unconf = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
-    assert unconf.status_code == 503
-    assert "not configured" in unconf.json()["detail"].lower()
-    assert db.query(Handover).filter(Handover.pickup_request_id == pickup_id).first() is None
+    adm_app = client.post(f"/api/admin/pickups/{pickup_id}/approve", headers=hdr_admin)
+    assert adm_app.status_code == 200
+    assert adm_app.json()["assigned"] is True
+    asg_id = adm_app.json()["assignment_id"]
 
-    # 5. Configure Resend mock -> Collector triggers Send OTP WITHOUT any GPS verification step!
-    monkeypatch.setattr(settings, "resend_api_key", "re_test_key_demo")
-    monkeypatch.setattr(settings, "email_from", "noreply@ecotrace.test")
-    emailed = []
+    # 3. Authorization: Customer and unassigned collector2 cannot submit collection proof (403)
+    assert (
+        client.post(
+            f"/api/assignments/{asg_id}/collect-proof",
+            data={"latitude": "13.0418", "longitude": "80.2518", "accuracy_meters": "12"},
+            files={"file": ("proof.png", valid_png, "image/png")},
+            headers=hdr_cust,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/assignments/{asg_id}/collect-proof",
+            data={"latitude": "13.0418", "longitude": "80.2518", "accuracy_meters": "12"},
+            files={"file": ("proof.png", valid_png, "image/png")},
+            headers=hdr_col2,
+        ).status_code
+        == 403
+    )
 
-    class EmailOkResp:
-        status_code = 200
-
-        def json(self):
-            return {"id": "email_123"}
-
-    class FakeEmailHttpClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def post(self, url, headers=None, json=None):
-            emailed.append(json)
-            return EmailOkResp()
-
-    with patch("app.services.email_service.httpx.Client", new=FakeEmailHttpClient):
-        sent = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
-    assert sent.status_code == 200
-    sent_json = sent.json()
-    assert "otp" not in sent_json
-    assert sent_json["otp_status"] == "sent"
-    assert sent_json["delivery_channel"] == "email"
-    assert "@" in sent_json["recipient_masked"]
-    assert len(emailed) == 1
-    assert emailed[0]["to"] == ["cust1@test.dev"]
-
-    # Extract actual 6-digit OTP from delivered email body and confirm DB stores only SHA-256 hash
-    import re
-
-    m = re.search(r"Your 6-digit Handover OTP is:\s*(\d{6})", emailed[0]["text"])
-    assert m is not None
-    delivered_otp = m.group(1)
-
-    h_row = db.query(Handover).filter(Handover.pickup_request_id == pickup_id).first()
-    assert h_row is not None
-    assert delivered_otp not in h_row.otp_hash
-    assert h_row.gps_verified is False  # GPS remains independent!
-
-    # Notification stored for customer WITHOUT plaintext OTP leak
-    cust_note = db.query(Notification).filter(Notification.user_id == seeded_actors["customer"].id, Notification.notification_type == "handover_otp").first()
-    assert cust_note is not None
-    assert delivered_otp not in cust_note.body
-
-    # 6. Resend within cooldown window -> 429 duplicate-send protection
-    cooldown_hit = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
-    assert cooldown_hit.status_code == 429
-    assert "wait" in cooldown_hit.json()["detail"].lower()
-
-    # 7. Customer and unassigned collector CANNOT verify OTP (403)
-    assert client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": delivered_otp}, headers=hdr_cust).status_code == 403
-    assert client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": delivered_otp}, headers=hdr_col2).status_code == 403
-
-    # 8. Brute-force lockout after max_attempts (5 failed tries -> 429 locked)
-    wrong_code = "000000" if delivered_otp != "000000" else "999999"
-    for _ in range(4):
-        bad = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": wrong_code}, headers=hdr_col1)
-        assert bad.status_code == 400
-    fifth = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": wrong_code}, headers=hdr_col1)
-    assert fifth.status_code == 429
-
-    # 9. After expiry/cooldown passes, Collector can resend a fresh OTP and verify successfully WITHOUT GPS!
-    h_row.otp_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-    db.commit()
-    with patch("app.services.email_service.httpx.Client", new=FakeEmailHttpClient):
-        resent = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
-    assert resent.status_code == 200
-    m2 = re.search(r"Your 6-digit Handover OTP is:\s*(\d{6})", emailed[-1]["text"])
-    fresh_otp = m2.group(1)
-
-    ok_verify = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": fresh_otp}, headers=hdr_col1)
-    assert ok_verify.status_code == 200
-    assert ok_verify.json()["otp_verified"] is True
-    assert ok_verify.json()["gps_verified"] is False
-
-    # Replay attempt rejected (409)
-    assert client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": fresh_otp}, headers=hdr_col1).status_code == 409
-
-    # Independent OTP completion succeeds & pickup status becomes 'collected'
-    done = client.post(
-        f"/api/assignments/{asg_id}/complete",
-        json={"collector_confirmed": True, "customer_confirmed": True, "actual_measured_weight_kg": 1.8},
+    # 4. Spoofed MIME file rejected cleanly (400) without completing collection
+    spoof = client.post(
+        f"/api/assignments/{asg_id}/collect-proof",
+        data={"latitude": "13.0418", "longitude": "80.2518", "accuracy_meters": "12"},
+        files={"file": ("evil.png", b"NOT_AN_IMAGE", "image/png")},
         headers=hdr_col1,
     )
-    assert done.status_code == 200
-    assert done.json()["status"] == "collected"
+    assert spoof.status_code == 400
+    assert db.query(PickupRequest).filter(PickupRequest.id == pickup_id).first().status == "assigned"
+
+    # 5. Valid in-app photo + valid automatic GPS within geofence -> collection completes
+    ok = client.post(
+        f"/api/assignments/{asg_id}/collect-proof",
+        data={"latitude": "13.0420", "longitude": "80.2519", "accuracy_meters": "14", "actual_measured_weight_kg": "5.2"},
+        files={"file": ("collection_proof.png", valid_png, "image/png")},
+        headers=hdr_col1,
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["status"] == "collected"
+    assert body["message"] == "E-waste collection completed successfully"
+    assert body["gps_verified"] is True
+
+    # 6. Evidence, GPS location, audit log, Customer & Admin views all updated cleanly
+    handover = db.query(Handover).filter(Handover.pickup_request_id == pickup_id).first()
+    assert handover is not None
+    assert handover.gps_verified is True
+    assert handover.evidence_photo_url.startswith("/uploads/evidence/")
+    assert db.query(TripLocation).filter(TripLocation.assignment_id == asg_id, TripLocation.within_geofence.is_(True)).count() == 1
+    assert db.query(AuditLog).filter(AuditLog.action == "collection_proof_completed", AuditLog.entity_id == pickup_id).count() == 1
+    assert db.query(Notification).filter(Notification.user_id == seeded_actors["customer"].id, Notification.related_entity_id == pickup_id).count() >= 1
+
+    cust_pickups = client.get("/api/pickups", headers=hdr_cust).json()
+    collected_cust = next(p for p in cust_pickups if p["id"] == pickup_id)
+    assert collected_cust["status"] == "collected"
+    assert collected_cust["gps_verified"] is True
+    assert collected_cust["evidence_photo_url"]
+
+    adm_reqs = client.get(f"/api/admin/requests?search={collected_cust['request_code']}", headers=hdr_admin).json()
+    assert adm_reqs[0]["status"] == "collected"
+    assert adm_reqs[0]["evidence_photo_url"]
+
+    # Signed URL access succeeds for customer, assigned collector, admin; rejected for unrelated customer2 (403)
+    assert client.get(f"/api/files/signed-url?pickup_id={pickup_id}&kind=evidence", headers=hdr_cust).status_code == 200
+    assert client.get(f"/api/files/signed-url?pickup_id={pickup_id}&kind=evidence", headers=hdr_col1).status_code == 200
+    assert client.get(f"/api/files/signed-url?pickup_id={pickup_id}&kind=evidence", headers=hdr_admin).status_code == 200
+    assert client.get(f"/api/files/signed-url?pickup_id={pickup_id}&kind=evidence", headers=seeded_actors["headers"]["customer2"]).status_code == 403
+
+    # Replay attempt rejected (409)
+    replay = client.post(
+        f"/api/assignments/{asg_id}/collect-proof",
+        data={"latitude": "13.0420", "longitude": "80.2519", "accuracy_meters": "14"},
+        files={"file": ("collection_proof.png", valid_png, "image/png")},
+        headers=hdr_col1,
+    )
+    assert replay.status_code == 409
+
 
 
 

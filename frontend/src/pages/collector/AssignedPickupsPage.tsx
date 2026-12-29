@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ExternalLink, KeyRound, Navigation } from 'lucide-react';
+import { ExternalLink, Camera, Navigation } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { StatusBadge } from '../../components/ui/StatusBadge';
@@ -103,8 +103,8 @@ export function AssignedPickupsPage({ historyOnly = false }: { historyOnly?: boo
                   )}
                   <Link to={`/collector/trip?assignmentId=${encodeURIComponent(a.id)}`}>
                     <Button size="sm">
-                      <KeyRound className="w-3.5 h-3.5" />
-                      Verify Customer / OTP
+                      <Camera className="w-3.5 h-3.5" />
+                      Capture Proof & Complete
                     </Button>
                   </Link>
                   {a.pickup && (

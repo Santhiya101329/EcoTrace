@@ -35,7 +35,7 @@ const ROLE_PROMPTS: Record<string, string[]> = {
   ],
   collector: [
     'What are my pending pickups?',
-    'How does GPS + OTP handover work?',
+    'How does photo proof and GPS verification work?',
     'How do I trigger an SOS alert?',
   ],
   recycler: [

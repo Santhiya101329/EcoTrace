@@ -391,11 +391,30 @@ describe('EcoTrace Design System & Core UI', () => {
     delete (window as any).SpeechRecognition;
   });
 
-  it('shows collector-only Send OTP / Verify OTP states on ActiveTripPage and hides Customer OTP button on MyItemsPage', async () => {
+  it('captures collection-proof photo + auto-GPS, verifies no OTP or separate Verify Arrival buttons remain, and shows success banner', async () => {
     const user = userEvent.setup();
     localStorage.setItem('ecotrace_access_token', 'col-jwt');
-    let currentOtpStatus: 'not_sent' | 'sent' | 'verified' = 'not_sent';
 
+    const getCurrentPositionMock = vi.fn((success: PositionCallback) => {
+      success({
+        coords: {
+          latitude: 13.0419,
+          longitude: 80.2519,
+          accuracy: 12,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+        },
+        timestamp: Date.now(),
+      } as GeolocationPosition);
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      value: { getCurrentPosition: getCurrentPositionMock },
+      configurable: true,
+    });
+
+    let completed = false;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith('/me')) {
@@ -414,59 +433,56 @@ describe('EcoTrace Design System & Core UI', () => {
       }
       if (url.endsWith('/collector/assignments')) {
         return new Response(
-          JSON.stringify([
-            {
-              id: 'asg-1',
-              pickup_request_id: 'pk-9',
-              collector_id: 'col-1',
-              status: 'on_the_way',
-              is_active: true,
-              offered_at: '2026-12-30T00:00:00Z',
-              handover: {
-                id: currentOtpStatus === 'not_sent' ? null : 'hd-9',
-                gps_verified: false,
-                otp_verified: currentOtpStatus === 'verified',
-                otp_status: currentOtpStatus,
-                resend_cooldown_remaining: currentOtpStatus === 'sent' ? 60 : 0,
-                customer_email_masked: 's***a@example.com',
-                customer_confirmed: currentOtpStatus === 'verified',
-                collector_confirmed: currentOtpStatus === 'verified',
-              },
-              pickup: {
-                id: 'pk-9',
-                request_code: 'ECO-OTP999',
-                category: 'Laptop',
-                item_name: 'ThinkPad X1',
-                quantity: 1,
-                address_line: '12 Anna Salai',
-                city: 'Chennai',
-                latitude: 13.04,
-                longitude: 80.25,
-                preferred_date: '2026-12-31',
-                preferred_time_slot: '10:00 - 12:00',
-                status: 'on_the_way',
-              },
-            },
-          ]),
+          JSON.stringify(
+            completed
+              ? []
+              : [
+                  {
+                    id: 'asg-1',
+                    pickup_request_id: 'pk-9',
+                    collector_id: 'col-1',
+                    status: 'on_the_way',
+                    is_active: true,
+                    offered_at: '2026-12-30T00:00:00Z',
+                    handover: {
+                      id: null,
+                      gps_verified: false,
+                      customer_confirmed: false,
+                      collector_confirmed: false,
+                    },
+                    pickup: {
+                      id: 'pk-9',
+                      request_code: 'ECO-PROOF99',
+                      category: 'Laptop',
+                      item_name: 'ThinkPad X1',
+                      quantity: 1,
+                      address_line: '12 Anna Salai',
+                      city: 'Chennai',
+                      latitude: 13.0418,
+                      longitude: 80.2518,
+                      preferred_date: '2026-12-31',
+                      preferred_time_slot: '10:00 - 12:00',
+                      status: 'on_the_way',
+                    },
+                  },
+                ]
+          ),
           { status: 200 }
         );
       }
-      if (url.endsWith('/assignments/asg-1/send-otp') && init?.method === 'POST') {
-        currentOtpStatus = 'sent';
+      if (url.endsWith('/assignments/asg-1/collect-proof') && init?.method === 'POST') {
+        completed = true;
         return new Response(
           JSON.stringify({
-            handover_id: 'hd-9',
-            otp_status: 'sent',
-            recipient_masked: 's***a@example.com',
-            cooldown_seconds: 60,
-            delivery_note: '6-digit verification OTP sent to customer email (s***a@example.com).',
+            pickup_id: 'pk-9',
+            assignment_id: 'asg-1',
+            status: 'collected',
+            message: 'E-waste collection completed successfully',
+            gps_verified: true,
+            distance_meters: 15.5,
           }),
           { status: 200 }
         );
-      }
-      if (url.endsWith('/assignments/asg-1/verify-otp') && init?.method === 'POST') {
-        currentOtpStatus = 'verified';
-        return new Response(JSON.stringify({ handover_id: 'hd-9', otp_verified: true, otp_status: 'verified' }), { status: 200 });
       }
       return new Response(JSON.stringify({ items: [], page: 1, page_size: 6, total_records: 0, total_pages: 1 }), { status: 200 });
     });
@@ -479,18 +495,21 @@ describe('EcoTrace Design System & Core UI', () => {
       </MemoryRouter>
     );
 
-    expect(await screen.findByText(/ECO-OTP999/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/OTP Not Sent/i).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByText(/ECO-PROOF99/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Send OTP|Verify OTP|Share GPS|verify arrival/i })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /^Send OTP$/i }));
-    expect(await screen.findByText(/6-digit verification OTP sent to customer email/i)).toBeInTheDocument();
+    const file = new File(['pngbytes'], 'proof.png', { type: 'image/png' });
+    const fileInput = screen.getByLabelText(/Capture collection-proof photo/i) as HTMLInputElement;
+    await user.upload(fileInput, file);
 
-    await user.type(screen.getByLabelText(/Enter 6-digit OTP from customer/i), '482913');
-    await user.click(screen.getByRole('button', { name: /Verify OTP/i }));
-    expect(await screen.findByText(/Customer Email OTP verified!/i)).toBeInTheDocument();
+    expect(getCurrentPositionMock).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/Within 150m geofence/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Complete Collection with Photo & GPS/i }));
+    expect(await screen.findByText(/E-waste collection completed successfully/i)).toBeInTheDocument();
     unmount();
 
-    // Customer MyItemsPage must NOT display any OTP trigger button
+    // Customer MyItemsPage has neither OTP controls nor OTP instructions
     render(
       <MemoryRouter>
         <AuthProvider>
@@ -499,6 +518,7 @@ describe('EcoTrace Design System & Core UI', () => {
       </MemoryRouter>
     );
     expect(screen.queryByRole('button', { name: /Handover OTP|Send OTP/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/6-digit code/i)).not.toBeInTheDocument();
 
     fetchSpy.mockRestore();
     localStorage.clear();
