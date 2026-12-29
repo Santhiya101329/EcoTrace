@@ -114,9 +114,17 @@ export interface AssignmentRecord {
   completed_at?: string | null;
   navigation_url?: string | null;
   handover?: {
-    id: string;
+    id?: string | null;
     gps_verified: boolean;
     otp_verified: boolean;
+    otp_status?: 'not_sent' | 'sent' | 'expired' | 'locked' | 'verified';
+    otp_attempts?: number;
+    max_attempts?: number;
+    attempts_remaining?: number;
+    otp_expires_at?: string | null;
+    otp_verified_at?: string | null;
+    resend_cooldown_remaining?: number;
+    customer_email_masked?: string | null;
     customer_confirmed: boolean;
     collector_confirmed: boolean;
     actual_measured_weight_kg?: number | null;

@@ -37,8 +37,19 @@ class Settings(BaseSettings):
     max_gps_accuracy_meters: float = 100.0
     otp_expire_minutes: int = 10
     otp_max_attempts: int = 5
+    otp_resend_cooldown_seconds: int = 60
     bulk_group_distance_km: float = 2.0
     supported_service_cities: str = "Chennai,Bengaluru,Coimbatore,Madurai,Hyderabad,Mumbai,Delhi"
+
+    # Email OTP delivery (BACKEND ONLY - configure SMTP_* or RESEND_API_KEY in Render)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_tls: bool = True
+    resend_api_key: str = ""
+    email_from: str = ""
 
     # Optional image verification
     image_verification_mode: str = "heuristic"

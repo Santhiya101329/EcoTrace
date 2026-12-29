@@ -125,6 +125,8 @@ export const SAMPLE_ASSIGNMENTS: AssignmentRecord[] = [
       id: 'hnd-smp-1',
       gps_verified: false,
       otp_verified: false,
+      otp_status: 'not_sent',
+      customer_email_masked: 'a****a@example.com',
       customer_confirmed: false,
       collector_confirmed: false,
     },

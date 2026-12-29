@@ -145,9 +145,20 @@ def test_full_end_to_end_handover_passport_and_certificate(client, db, seeded_ac
     assert near.status_code == 200
     handover_id = near.json()["handover_id"]
 
-    # 5. Customer generates OTP
-    otp_res = client.post(f"/api/handovers/{handover_id}/generate-otp", headers=hdr_cust).json()
-    otp = otp_res["otp"]
+    # 5. Customer CANNOT initiate OTP (403); assigned Collector sends OTP via Email (never exposed in API response)
+    assert client.post(f"/api/handovers/{handover_id}/generate-otp", headers=hdr_cust).status_code == 403
+    sent_otps = []
+
+    def fake_send_otp(**kwargs):
+        sent_otps.append(kwargs["otp_code"])
+        return ("smtp", "c***1@test.dev")
+
+    with patch("app.api.verification.send_otp_email", side_effect=fake_send_otp):
+        otp_res = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
+    assert otp_res.status_code == 200
+    assert "otp" not in otp_res.json()
+    assert otp_res.json()["otp_status"] == "sent"
+    otp = sent_otps[-1]
     assert len(otp) == 6
 
     # 6. Wrong OTP rejected
@@ -543,8 +554,14 @@ def test_pagination_admin_user_patch_and_customer_impact_isolation(client, db, s
         json={"latitude": 13.0418, "longitude": 80.2518, "accuracy_meters": 10},
         headers=hdr_col1,
     ).json()
-    otp = client.post(f"/api/handovers/{arr['handover_id']}/generate-otp", headers=hdr_cust1).json()["otp"]
-    client.post(f"/api/handovers/{arr['handover_id']}/verify-otp", json={"otp": otp}, headers=hdr_col1)
+    captured_otp = []
+    with patch(
+        "app.api.verification.send_otp_email",
+        side_effect=lambda **kw: (captured_otp.append(kw["otp_code"]) or ("smtp", "c***1@test.dev")),
+    ):
+        send_res = client.post(f"/api/assignments/{target_asg['id']}/send-otp", headers=hdr_col1)
+        assert send_res.status_code == 200
+    client.post(f"/api/handovers/{arr['handover_id']}/verify-otp", json={"otp": captured_otp[-1]}, headers=hdr_col1)
     client.post(
         f"/api/assignments/{target_asg['id']}/complete",
         json={"collector_confirmed": True, "customer_confirmed": True, "actual_measured_weight_kg": 2.0},
@@ -1189,5 +1206,146 @@ def test_admin_filters_reject_guards_and_gemini_normalization(client, db, seeded
     sent_contents = captured_calls[-1][1]["contents"]
     assert len(sent_contents) == 1
     assert sent_contents[0]["role"] == "user"
+
+
+def test_collector_initiated_email_otp_workflow_security_and_states(client, db, seeded_actors, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.core.config import settings
+    from app.core.rate_limit import rate_limiter
+    from app.models.entities import Handover, Notification
+
+    rate_limiter.reset()
+    hdr_cust = seeded_actors["headers"]["customer"]
+    hdr_col1 = seeded_actors["headers"]["collector1"]
+    hdr_col2 = seeded_actors["headers"]["collector2"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+    tomorrow = seeded_actors["tomorrow"]
+
+    # 1. Customer books pickup -> auto-assigned to collector1; note GPS arrival is NEVER invoked!
+    created = client.post("/api/pickups", json=_sample_pickup(tomorrow, item_name="OtpTestLaptop"), headers=hdr_cust).json()
+    pickup_id = created["id"]
+    asgs = client.get("/api/collector/assignments", headers=hdr_col1).json()
+    asg = next(a for a in asgs if a["pickup_request_id"] == pickup_id)
+    asg_id = asg["id"]
+    assert asg["handover"]["otp_status"] == "not_sent"
+    assert asg["handover"]["gps_verified"] is False
+
+    # 2. Verify-otp fails cleanly before OTP is sent
+    pre_verify = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": "123456"}, headers=hdr_col1)
+    assert pre_verify.status_code == 400
+    assert "no otp has been sent" in pre_verify.json()["detail"].lower()
+
+    # 3. STRICT AUTH: Customer, unassigned collector2, and Admin CANNOT send or verify OTP (403)
+    assert client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_cust).status_code == 403
+    assert client.post(f"/api/handovers/{asg_id}/generate-otp", headers=hdr_cust).status_code == 403
+    assert client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col2).status_code == 403
+    assert client.post(f"/api/handovers/{asg_id}/generate-otp", headers=hdr_admin).status_code == 403
+
+    # 4. When email provider is unconfigured -> HTTP 503 with clear error (NO fake "sent" & NO active hash)
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_username", "")
+    monkeypatch.setattr(settings, "smtp_password", "")
+    monkeypatch.setattr(settings, "resend_api_key", "")
+    unconf = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
+    assert unconf.status_code == 503
+    assert "not configured" in unconf.json()["detail"].lower()
+    assert db.query(Handover).filter(Handover.pickup_request_id == pickup_id).first() is None
+
+    # 5. Configure Resend mock -> Collector triggers Send OTP WITHOUT any GPS verification step!
+    monkeypatch.setattr(settings, "resend_api_key", "re_test_key_demo")
+    monkeypatch.setattr(settings, "email_from", "noreply@ecotrace.test")
+    emailed = []
+
+    class EmailOkResp:
+        status_code = 200
+
+        def json(self):
+            return {"id": "email_123"}
+
+    class FakeEmailHttpClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            emailed.append(json)
+            return EmailOkResp()
+
+    with patch("app.services.email_service.httpx.Client", new=FakeEmailHttpClient):
+        sent = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
+    assert sent.status_code == 200
+    sent_json = sent.json()
+    assert "otp" not in sent_json
+    assert sent_json["otp_status"] == "sent"
+    assert sent_json["delivery_channel"] == "email"
+    assert "@" in sent_json["recipient_masked"]
+    assert len(emailed) == 1
+    assert emailed[0]["to"] == ["cust1@test.dev"]
+
+    # Extract actual 6-digit OTP from delivered email body and confirm DB stores only SHA-256 hash
+    import re
+
+    m = re.search(r"Your 6-digit Handover OTP is:\s*(\d{6})", emailed[0]["text"])
+    assert m is not None
+    delivered_otp = m.group(1)
+
+    h_row = db.query(Handover).filter(Handover.pickup_request_id == pickup_id).first()
+    assert h_row is not None
+    assert delivered_otp not in h_row.otp_hash
+    assert h_row.gps_verified is False  # GPS remains independent!
+
+    # Notification stored for customer WITHOUT plaintext OTP leak
+    cust_note = db.query(Notification).filter(Notification.user_id == seeded_actors["customer"].id, Notification.notification_type == "handover_otp").first()
+    assert cust_note is not None
+    assert delivered_otp not in cust_note.body
+
+    # 6. Resend within cooldown window -> 429 duplicate-send protection
+    cooldown_hit = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
+    assert cooldown_hit.status_code == 429
+    assert "wait" in cooldown_hit.json()["detail"].lower()
+
+    # 7. Customer and unassigned collector CANNOT verify OTP (403)
+    assert client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": delivered_otp}, headers=hdr_cust).status_code == 403
+    assert client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": delivered_otp}, headers=hdr_col2).status_code == 403
+
+    # 8. Brute-force lockout after max_attempts (5 failed tries -> 429 locked)
+    wrong_code = "000000" if delivered_otp != "000000" else "999999"
+    for _ in range(4):
+        bad = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": wrong_code}, headers=hdr_col1)
+        assert bad.status_code == 400
+    fifth = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": wrong_code}, headers=hdr_col1)
+    assert fifth.status_code == 429
+
+    # 9. After expiry/cooldown passes, Collector can resend a fresh OTP and verify successfully WITHOUT GPS!
+    h_row.otp_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db.commit()
+    with patch("app.services.email_service.httpx.Client", new=FakeEmailHttpClient):
+        resent = client.post(f"/api/assignments/{asg_id}/send-otp", headers=hdr_col1)
+    assert resent.status_code == 200
+    m2 = re.search(r"Your 6-digit Handover OTP is:\s*(\d{6})", emailed[-1]["text"])
+    fresh_otp = m2.group(1)
+
+    ok_verify = client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": fresh_otp}, headers=hdr_col1)
+    assert ok_verify.status_code == 200
+    assert ok_verify.json()["otp_verified"] is True
+    assert ok_verify.json()["gps_verified"] is False
+
+    # Replay attempt rejected (409)
+    assert client.post(f"/api/assignments/{asg_id}/verify-otp", json={"otp": fresh_otp}, headers=hdr_col1).status_code == 409
+
+    # Independent OTP completion succeeds & pickup status becomes 'collected'
+    done = client.post(
+        f"/api/assignments/{asg_id}/complete",
+        json={"collector_confirmed": True, "customer_confirmed": True, "actual_measured_weight_kg": 1.8},
+        headers=hdr_col1,
+    )
+    assert done.status_code == 200
+    assert done.json()["status"] == "collected"
+
 
 

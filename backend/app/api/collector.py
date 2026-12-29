@@ -24,6 +24,7 @@ from app.schemas.operations import (
 )
 from app.services.assignment_engine import auto_assign_collector
 from app.services.notification_service import create_notification
+from app.services.otp_service import compute_otp_state
 from app.utils.geo import build_google_maps_url, haversine_meters
 
 router = APIRouter(tags=["Collector & Trips"])
@@ -59,15 +60,23 @@ def list_collector_assignments(
         .filter(PickupRequest.id.in_(pickup_ids))
         .all()
     }
-    handovers_by_asg = {
-        str(h.assignment_id): h
-        for h in db.query(Handover).filter(Handover.assignment_id.in_(asg_ids)).all()
+    handovers_by_pickup = {
+        str(h.pickup_request_id): h
+        for h in db.query(Handover).filter(Handover.pickup_request_id.in_(pickup_ids)).all()
     }
+    cust_ids = {p.customer_id for p in pickups_by_id.values() if p.customer_id}
+    customers_by_id = (
+        {str(u.id): u for u in db.query(User).filter(User.id.in_(cust_ids)).all()}
+        if cust_ids
+        else {}
+    )
 
     results = []
     for a in assignments:
         pickup = pickups_by_id.get(str(a.pickup_request_id))
-        handover = handovers_by_asg.get(str(a.id))
+        handover = handovers_by_pickup.get(str(a.pickup_request_id))
+        cust = customers_by_id.get(str(pickup.customer_id)) if pickup else None
+        otp_state = compute_otp_state(handover, customer_email=cust.email if cust else None)
         results.append(
             {
                 "id": a.id,
@@ -85,15 +94,13 @@ def list_collector_assignments(
                 "completed_at": a.completed_at,
                 "navigation_url": build_google_maps_url(pickup.latitude, pickup.longitude) if pickup else None,
                 "handover": {
-                    "id": handover.id,
-                    "gps_verified": handover.gps_verified,
-                    "otp_verified": handover.otp_verified,
-                    "customer_confirmed": handover.customer_confirmed,
-                    "collector_confirmed": handover.collector_confirmed,
-                    "actual_measured_weight_kg": handover.actual_measured_weight_kg,
-                }
-                if handover
-                else None,
+                    "id": handover.id if handover else None,
+                    "gps_verified": handover.gps_verified if handover else False,
+                    "customer_confirmed": handover.customer_confirmed if handover else False,
+                    "collector_confirmed": handover.collector_confirmed if handover else False,
+                    "actual_measured_weight_kg": handover.actual_measured_weight_kg if handover else None,
+                    **otp_state,
+                },
                 "pickup": {
                     "id": pickup.id,
                     "request_code": pickup.request_code,
@@ -400,9 +407,7 @@ def complete_assignment(
         raise HTTPException(status_code=404, detail="Pickup request not found.")
 
     handover = db.query(Handover).filter(Handover.pickup_request_id == pickup.id).first()
-    if not handover or not handover.gps_verified:
-        raise HTTPException(status_code=400, detail="GPS geofence arrival must be verified before completion.")
-    if not handover.otp_verified:
+    if not handover or not handover.otp_verified:
         raise HTTPException(status_code=400, detail="Customer OTP must be verified before completion.")
     if not (payload.customer_confirmed and payload.collector_confirmed):
         raise HTTPException(status_code=400, detail="Both customer and collector handover confirmations are required.")
@@ -450,6 +455,7 @@ def complete_assignment(
     if profile and profile.active_workload > 0:
         profile.active_workload -= 1
 
+    gps_label = "verified" if handover.gps_verified else "not recorded"
     record_status_change(
         db,
         pickup_request_id=pickup.id,
@@ -457,8 +463,8 @@ def complete_assignment(
         to_status="collected",
         changed_by=current_user.id,
         actor_role=current_user.role,
-        reason="Handover completed using GPS geofence + OTP + dual confirmation.",
-        metadata={"actual_measured_weight_kg": payload.actual_measured_weight_kg},
+        reason=f"Handover completed using verified customer Email OTP (GPS geofence: {gps_label}).",
+        metadata={"actual_measured_weight_kg": payload.actual_measured_weight_kg, "gps_verified": handover.gps_verified},
     )
     record_audit_log(
         db,
@@ -467,7 +473,12 @@ def complete_assignment(
         action="handover_completed",
         entity_type="pickup_request",
         entity_id=pickup.id,
-        details={"weight_kg": payload.actual_measured_weight_kg, "weight_status": pickup.weight_verification_status},
+        details={
+            "weight_kg": payload.actual_measured_weight_kg,
+            "weight_status": pickup.weight_verification_status,
+            "otp_verified": handover.otp_verified,
+            "gps_verified": handover.gps_verified,
+        },
     )
     create_notification(
         db,

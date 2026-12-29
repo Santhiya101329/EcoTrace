@@ -22,6 +22,8 @@ import { RegisterPage } from '../pages/public/RegisterPage';
 import { LoginPage } from '../pages/public/LoginPage';
 import { AdminDashboard } from '../pages/admin/AdminDashboard';
 import { AdminRequestsPage } from '../pages/admin/AdminOperationsPages';
+import { ActiveTripPage } from '../pages/collector/ActiveTripPage';
+import { MyItemsPage } from '../pages/customer/MyItemsPage';
 import { Pagination } from '../components/ui/Pagination';
 
 describe('EcoTrace Design System & Core UI', () => {
@@ -387,5 +389,118 @@ describe('EcoTrace Design System & Core UI', () => {
 
     fetchSpy.mockRestore();
     delete (window as any).SpeechRecognition;
+  });
+
+  it('shows collector-only Send OTP / Verify OTP states on ActiveTripPage and hides Customer OTP button on MyItemsPage', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('ecotrace_access_token', 'col-jwt');
+    let currentOtpStatus: 'not_sent' | 'sent' | 'verified' = 'not_sent';
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/me')) {
+        return new Response(
+          JSON.stringify({
+            id: 'col-1',
+            email: 'col@ecotrace.local',
+            full_name: 'Ravi Collector',
+            role: 'collector',
+            is_active: true,
+            is_approved: true,
+            preferred_language: 'en',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/collector/assignments')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'asg-1',
+              pickup_request_id: 'pk-9',
+              collector_id: 'col-1',
+              status: 'on_the_way',
+              is_active: true,
+              offered_at: '2026-12-30T00:00:00Z',
+              handover: {
+                id: currentOtpStatus === 'not_sent' ? null : 'hd-9',
+                gps_verified: false,
+                otp_verified: currentOtpStatus === 'verified',
+                otp_status: currentOtpStatus,
+                resend_cooldown_remaining: currentOtpStatus === 'sent' ? 60 : 0,
+                customer_email_masked: 's***a@example.com',
+                customer_confirmed: currentOtpStatus === 'verified',
+                collector_confirmed: currentOtpStatus === 'verified',
+              },
+              pickup: {
+                id: 'pk-9',
+                request_code: 'ECO-OTP999',
+                category: 'Laptop',
+                item_name: 'ThinkPad X1',
+                quantity: 1,
+                address_line: '12 Anna Salai',
+                city: 'Chennai',
+                latitude: 13.04,
+                longitude: 80.25,
+                preferred_date: '2026-12-31',
+                preferred_time_slot: '10:00 - 12:00',
+                status: 'on_the_way',
+              },
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/assignments/asg-1/send-otp') && init?.method === 'POST') {
+        currentOtpStatus = 'sent';
+        return new Response(
+          JSON.stringify({
+            handover_id: 'hd-9',
+            otp_status: 'sent',
+            recipient_masked: 's***a@example.com',
+            cooldown_seconds: 60,
+            delivery_note: '6-digit verification OTP sent to customer email (s***a@example.com).',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/assignments/asg-1/verify-otp') && init?.method === 'POST') {
+        currentOtpStatus = 'verified';
+        return new Response(JSON.stringify({ handover_id: 'hd-9', otp_verified: true, otp_status: 'verified' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [], page: 1, page_size: 6, total_records: 0, total_pages: 1 }), { status: 200 });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <AuthProvider>
+          <ActiveTripPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText(/ECO-OTP999/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/OTP Not Sent/i).length).toBeGreaterThanOrEqual(1);
+
+    await user.click(screen.getByRole('button', { name: /^Send OTP$/i }));
+    expect(await screen.findByText(/6-digit verification OTP sent to customer email/i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/Enter 6-digit OTP from customer/i), '482913');
+    await user.click(screen.getByRole('button', { name: /Verify OTP/i }));
+    expect(await screen.findByText(/Customer Email OTP verified!/i)).toBeInTheDocument();
+    unmount();
+
+    // Customer MyItemsPage must NOT display any OTP trigger button
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <MyItemsPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(screen.queryByRole('button', { name: /Handover OTP|Send OTP/i })).not.toBeInTheDocument();
+
+    fetchSpy.mockRestore();
+    localStorage.clear();
   });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Image as ImageIcon, KeyRound, XCircle } from 'lucide-react';
+import { Image as ImageIcon, XCircle } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { StatusBadge } from '../../components/ui/StatusBadge';
@@ -24,7 +24,6 @@ export function MyItemsPage() {
   const [totalRecords, setTotalRecords] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [otpMessages, setOtpMessages] = useState<Record<string, string>>({});
   const [signedPhotos, setSignedPhotos] = useState<Record<string, string>>({});
   const [cancelTarget, setCancelTarget] = useState<PickupRequestRecord | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -66,33 +65,6 @@ export function MyItemsPage() {
       }
     } catch (err: any) {
       setError(err?.message || 'Unable to load private photo URL.');
-    }
-  };
-
-  const handleGenerateOtp = async (pickupId: string) => {
-    if (isPreviewMode) {
-      setOtpMessages((prev) => ({
-        ...prev,
-        [pickupId]: 'Sample Preview: Live OTP generation requires collector GPS arrival verification on the backend.',
-      }));
-      return;
-    }
-    try {
-      const res = await apiRequest<{ otp?: string; expires_at: string; delivery_note: string }>(
-        `/handovers/${pickupId}/generate-otp`,
-        { method: 'POST' }
-      );
-      setOtpMessages((prev) => ({
-        ...prev,
-        [pickupId]: res.otp
-          ? `Your handover OTP: ${res.otp} (share only at physical handover).`
-          : res.delivery_note,
-      }));
-    } catch (err: any) {
-      setOtpMessages((prev) => ({
-        ...prev,
-        [pickupId]: err?.message || 'OTP unavailable until collector verifies GPS arrival.',
-      }));
     }
   };
 
@@ -177,12 +149,6 @@ export function MyItemsPage() {
                       Photo
                     </Button>
                   )}
-                  {['on_the_way', 'assigned'].includes(p.status) && (
-                    <Button size="sm" onClick={() => handleGenerateOtp(p.id)}>
-                      <KeyRound className="w-3.5 h-3.5" />
-                      Handover OTP
-                    </Button>
-                  )}
                   {CANCELLABLE_STATUSES.includes(p.status) && (
                     <Button size="sm" variant="ghost" className="text-eco-danger" onClick={() => setCancelTarget(p)}>
                       <XCircle className="w-3.5 h-3.5" />
@@ -191,18 +157,18 @@ export function MyItemsPage() {
                   )}
                 </div>
 
+                {['assigned', 'on_the_way'].includes(p.status) && (
+                  <p className="text-xs font-medium text-eco-dark bg-[#E5F7ED] border border-[#B7E4CC] rounded-[10px] p-2.5">
+                    Handover OTP: Your assigned collector will click <strong>Send OTP</strong> at handover to email a 6-digit code to your registered email address. Share that code with the collector during physical handover.
+                  </p>
+                )}
+
                 {signedPhotos[p.id] && (
                   <img
                     src={signedPhotos[p.id]}
                     alt={`${p.item_name} uploaded photo`}
                     className="w-full max-h-40 object-cover rounded-[12px] border border-eco-border"
                   />
-                )}
-
-                {otpMessages[p.id] && (
-                  <p className="text-xs font-semibold text-eco-dark bg-[#EFFBD8] border border-[#CBE88B] rounded-[10px] p-2.5">
-                    {otpMessages[p.id]}
-                  </p>
                 )}
               </div>
             </Card>
