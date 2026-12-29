@@ -11,6 +11,7 @@ from app.models.entities import BackgroundJob, PickupRequest
 from app.repositories.audit_repo import record_status_change
 from app.services.assignment_engine import auto_assign_collector
 from app.services.validation_engine import validate_pickup_request
+from app.utils.json_safe import make_json_safe
 
 WORKER_ID = f"worker-{socket.gethostname()}"
 
@@ -35,7 +36,7 @@ def enqueue_job(
     job = BackgroundJob(
         job_type=job_type,
         idempotency_key=idempotency_key,
-       payload_json=json.loads(json.dumps(payload, default=str)),
+        payload_json=make_json_safe(payload),
         status="queued",
         max_attempts=max_attempts,
         run_after=datetime.now(timezone.utc),

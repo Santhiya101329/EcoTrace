@@ -12,7 +12,6 @@ export function LoginPage() {
     user,
     loading: authLoading,
     login,
-    signInWithGoogle,
     resetPassword,
     enterPreviewMode,
     error: authError,
@@ -24,16 +23,15 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [resetMsg, setResetMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
 
-  // Redirect automatically after OAuth callback (PKCE/implicit) or active session restore
+  // Redirect automatically after active session restore
   useEffect(() => {
     if (!authLoading && user && ['customer', 'collector', 'recycler', 'admin'].includes(user.role)) {
       navigate(`/${user.role}/dashboard`, { replace: true });
     }
   }, [authLoading, user, navigate]);
 
-  // Surface OAuth provider errors returned in URL query/hash cleanly
+  // Surface external auth callback errors returned in URL query/hash cleanly
   useEffect(() => {
     const searchParams = new URLSearchParams(location.search);
     const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -57,21 +55,9 @@ export function LoginPage() {
       const user = await login(email, password);
       navigate(`/${user.role}/dashboard`);
     } catch (err: any) {
-      setError(err?.message || 'Unable to sign in. Verify that the FastAPI backend is running.');
+      setError(err?.message || 'Unable to sign in right now. Please check your credentials and try again.');
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleGoogle = async () => {
-    setError(null);
-    setResetMsg(null);
-    setGoogleLoading(true);
-    try {
-      await signInWithGoogle();
-    } catch (err: any) {
-      setError(err?.message || 'Google OAuth failed.');
-      setGoogleLoading(false);
     }
   };
 
@@ -128,19 +114,6 @@ export function LoginPage() {
             <span>{resetMsg}</span>
           </div>
         )}
-
-        <Button variant="outline" fullWidth onClick={handleGoogle} type="button" loading={googleLoading}>
-          <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
-            <path fill="#0F7A4F" d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z" />
-          </svg>
-          Continue with Google (Supabase OAuth)
-        </Button>
-
-        <div className="relative flex items-center">
-          <div className="flex-grow border-t border-eco-border" />
-          <span className="mx-3 text-xs font-semibold text-eco-muted uppercase">Or email login</span>
-          <div className="flex-grow border-t border-eco-border" />
-        </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <Input

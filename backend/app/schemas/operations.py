@@ -1,7 +1,7 @@
 """Collector, recycler, verification, complaint, safety, bulk, impact, and AI schemas."""
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # Collector & Assignment
@@ -126,17 +126,41 @@ class AiChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=1000)
 
+    @field_validator("content")
+    @classmethod
+    def strip_content(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Message content cannot be blank.")
+        return cleaned
+
 
 class AiChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     language: Literal["en", "ta"] = "en"
     history: List[AiChatMessage] = Field(default_factory=list, max_length=12)
 
+    @field_validator("message")
+    @classmethod
+    def strip_message(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Message cannot be empty.")
+        return cleaned
+
 
 class AiVoiceQueryRequest(BaseModel):
     transcript: str = Field(min_length=1, max_length=1000)
     language: Literal["en", "ta"] = "en"
     history: List[AiChatMessage] = Field(default_factory=list, max_length=12)
+
+    @field_validator("transcript")
+    @classmethod
+    def strip_transcript(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Voice transcript cannot be empty.")
+        return cleaned
 
 
 class AiSuggestedAction(BaseModel):
@@ -155,3 +179,4 @@ class AiChatResponse(BaseModel):
     suggested_actions: List[AiSuggestedAction] = []
     live_data_used: bool = False
     disclaimer: Optional[str] = None
+    error_type: Optional[str] = None

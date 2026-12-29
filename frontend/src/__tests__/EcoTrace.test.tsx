@@ -21,6 +21,7 @@ import { TrackPassportPage } from '../pages/public/TrackPassportPage';
 import { RegisterPage } from '../pages/public/RegisterPage';
 import { LoginPage } from '../pages/public/LoginPage';
 import { AdminDashboard } from '../pages/admin/AdminDashboard';
+import { AdminRequestsPage } from '../pages/admin/AdminOperationsPages';
 import { Pagination } from '../components/ui/Pagination';
 
 describe('EcoTrace Design System & Core UI', () => {
@@ -150,7 +151,7 @@ describe('EcoTrace Design System & Core UI', () => {
     expect(onPageChange).toHaveBeenCalledWith(2);
   });
 
-  it('surfaces OAuth callback error descriptions cleanly on LoginPage', () => {
+  it('renders LoginPage without non-functional Google OAuth button while preserving email/password login and sanitized callback errors', () => {
     render(
       <MemoryRouter initialEntries={['/login?error=access_denied&error_description=Unsupported+provider']}>
         <AuthProvider>
@@ -159,6 +160,53 @@ describe('EcoTrace Design System & Core UI', () => {
       </MemoryRouter>
     );
     expect(screen.getByRole('alert')).toHaveTextContent(/Unsupported provider/i);
+    expect(screen.queryByRole('button', { name: /Continue with Google/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Email address/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Password/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Sign in$/i })).toBeInTheDocument();
+  });
+
+  it('sends clean conversation history in AiChatbot and provides Retry on upstream failure', async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/ai/health')) {
+        return new Response(JSON.stringify({ status: 'configured', key_present: true }), { status: 200 });
+      }
+      if (url.endsWith('/ai/chat')) {
+        return new Response(
+          JSON.stringify({
+            reply: 'EcoTrace AI Assistant is temporarily unavailable right now.',
+            provider: 'gemini',
+            error_type: 'upstream_error',
+            disclaimer: 'Upstream AI returned HTTP 500.',
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+    });
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <AiChatbot />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    await user.click(screen.getByRole('button', { name: /Open EcoTrace AI Assistant/i }));
+    await user.type(screen.getByLabelText(/Message EcoTrace AI Assistant/i), 'How does EcoTrace work?');
+    await user.click(screen.getByRole('button', { name: /Send message/i }));
+
+    expect(await screen.findByRole('button', { name: /Retry/i })).toBeInTheDocument();
+
+    const chatCalls = fetchSpy.mock.calls.filter(([u]) => String(u).endsWith('/ai/chat'));
+    expect(chatCalls).toHaveLength(1);
+    const bodySent = JSON.parse(String(chatCalls[0][1]?.body));
+    expect(bodySent.message).toBe('How does EcoTrace work?');
+    expect(bodySent.history).toEqual([]);
+
+    fetchSpy.mockRestore();
   });
 
   it('renders AdminDashboard overview metric cards without crashing', () => {
@@ -173,5 +221,82 @@ describe('EcoTrace Design System & Core UI', () => {
     expect(screen.getByText(/Total Customers/i)).toBeInTheDocument();
     expect(screen.getByText(/Total Collectors/i)).toBeInTheDocument();
     expect(screen.getByText(/Total Recyclers/i)).toBeInTheDocument();
+  });
+
+  it('renders AdminRequestsPage filters and handles Approve / Reject reason modal with persistence reload', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('ecotrace_access_token', 'admin-jwt-tok');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/me')) {
+        return new Response(
+          JSON.stringify({
+            id: 'admin-1',
+            email: 'admin@ecotrace.local',
+            full_name: 'Admin User',
+            role: 'admin',
+            is_active: true,
+            is_approved: true,
+            preferred_language: 'en',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/admin/collectors')) {
+        return new Response(
+          JSON.stringify([{ user_id: 'col-1', full_name: 'Ravi Collector', service_city: 'Chennai', is_approved: true, active_workload: 0, max_capacity: 8 }]),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/admin/requests')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'pk-1',
+                request_code: 'ECO-TEST01',
+                customer_id: 'c-1',
+                customer_name: 'Meera',
+                customer_email: 'meera@example.com',
+                category: 'Laptop',
+                item_name: 'Old ThinkPad',
+                city: 'Chennai',
+                status: 'pending',
+              },
+            ],
+            page: 1,
+            page_size: 15,
+            total_records: 1,
+            total_pages: 1,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/admin/pickups/pk-1/reject') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'pk-1', status: 'rejected' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <AdminRequestsPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('ECO-TEST01')).toBeInTheDocument();
+    expect(screen.getByLabelText(/From date/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/To date/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^Reject$/i }));
+    expect(await screen.findByText(/Reject Pickup Request: ECO-TEST01/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Confirm Rejection/i }));
+
+    expect(await screen.findByText(/Request ECO-TEST01 rejected/i)).toBeInTheDocument();
+
+    fetchSpy.mockRestore();
+    localStorage.clear();
   });
 });

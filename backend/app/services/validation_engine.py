@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.entities import PickupRequest, RequestValidationResult
+from app.utils.json_safe import as_str_id, make_json_safe
 from app.services.image_verification import CATEGORY_KEYWORDS, detect_duplicate_image
 from app.utils.status_machine import VALID_CATEGORIES
 
@@ -170,9 +171,9 @@ def validate_pickup_request(
         summary = "All automated validation checks passed. Eligible for automatic collector assignment."
 
     result = RequestValidationResult(
-        pickup_request_id=pickup.id,
+        pickup_request_id=as_str_id(pickup.id) or "",
         outcome=outcome,
-        checks_json=checks,
+        checks_json=make_json_safe(checks),
         image_predicted_label=image_predicted_label,
         image_confidence=image_confidence,
         duplicate_image_detected=dup_img_detected,

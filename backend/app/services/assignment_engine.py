@@ -4,6 +4,7 @@ Uses Haversine distance, availability, active workload, capacity, service area,
 priority, and DB concurrency safety (preventing duplicate active assignments).
 """
 from datetime import datetime, timezone
+import math
 from typing import List, Optional, Tuple
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -12,8 +13,20 @@ from app.models.entities import Assignment, CollectorProfile, PickupRequest, Use
 from app.repositories.audit_repo import record_audit_log, record_status_change
 from app.services.notification_service import create_notification
 from app.utils.geo import haversine_km
+from app.utils.json_safe import as_str_id
 
 PRIORITY_BONUS = {"bulk": 12.0, "high": 8.0, "normal": 0.0, "low": -2.0}
+
+
+def _has_valid_coords(lat: Optional[float], lon: Optional[float]) -> bool:
+    if lat is None or lon is None:
+        return False
+    return (
+        math.isfinite(lat)
+        and math.isfinite(lon)
+        and -90.0 <= float(lat) <= 90.0
+        and -180.0 <= float(lon) <= 180.0
+    )
 
 
 def _rank_eligible_collectors(
@@ -22,7 +35,9 @@ def _rank_eligible_collectors(
     *,
     exclude_collector_ids: Optional[set[str]] = None,
 ) -> List[Tuple[float, float, CollectorProfile, User, str]]:
-    excluded = exclude_collector_ids or set()
+    if not _has_valid_coords(pickup.latitude, pickup.longitude):
+        return []
+    excluded = {str(cid) for cid in (exclude_collector_ids or set())}
     rows = (
         db.query(CollectorProfile, User)
         .join(User, User.id == CollectorProfile.user_id)
@@ -37,15 +52,16 @@ def _rank_eligible_collectors(
     )
 
     ranked: List[Tuple[float, float, CollectorProfile, User, str]] = []
-    city_lower = pickup.city.strip().lower()
+    city_lower = (pickup.city or "").strip().lower()
 
     for profile, user in rows:
-        if user.id in excluded:
+        user_id_str = as_str_id(user.id)
+        if not user_id_str or user_id_str in excluded:
             continue
-        if profile.service_city.strip().lower() != city_lower:
+        if (profile.service_city or "").strip().lower() != city_lower:
             continue
 
-        if profile.current_latitude is not None and profile.current_longitude is not None:
+        if _has_valid_coords(profile.current_latitude, profile.current_longitude):
             dist_km = haversine_km(
                 profile.current_latitude,
                 profile.current_longitude,
@@ -105,11 +121,12 @@ def auto_assign_collector(
     )
 
     if forced_collector_id:
+        forced_id_str = as_str_id(forced_collector_id)
         profile = (
             db.query(CollectorProfile)
             .join(User, User.id == CollectorProfile.user_id)
             .filter(
-                User.id == forced_collector_id,
+                User.id == forced_id_str,
                 User.role == "collector",
                 User.is_active.is_(True),
                 User.is_approved.is_(True),
@@ -118,10 +135,12 @@ def auto_assign_collector(
         )
         if not profile:
             return None
-        if profile.active_workload >= profile.max_capacity:
+        if not profile.is_available or profile.active_workload >= profile.max_capacity:
             return None
         dist_km = 0.0
-        if profile.current_latitude is not None and profile.current_longitude is not None:
+        if _has_valid_coords(profile.current_latitude, profile.current_longitude) and _has_valid_coords(
+            pickup.latitude, pickup.longitude
+        ):
             dist_km = haversine_km(
                 profile.current_latitude,
                 profile.current_longitude,
@@ -154,13 +173,18 @@ def auto_assign_collector(
                 entity_id=pickup.id,
                 details={"city": pickup.city, "excluded_count": len(exclude_collector_ids or ())},
             )
-            db.commit()
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
             return None
         chosen = ranked[0]
 
     score, dist_km, profile, collector_user, reason = chosen
+    collector_id_str = as_str_id(collector_user.id)
 
-    # Guard workload increment atomically
+    # Guard workload increment atomically inside the same transaction as assignment + audit logs
     updated = (
         db.query(CollectorProfile)
         .filter(
@@ -174,8 +198,8 @@ def auto_assign_collector(
         return None
 
     assignment = Assignment(
-        pickup_request_id=pickup.id,
-        collector_id=collector_user.id,
+        pickup_request_id=as_str_id(pickup.id),
+        collector_id=collector_id_str,
         status="offered",
         distance_km=round(dist_km, 3),
         assignment_score=round(score, 3),
@@ -191,45 +215,45 @@ def auto_assign_collector(
     for item in pickup.items:
         item.passport_status = "assigned"
 
-    record_status_change(
-        db,
-        pickup_request_id=pickup.id,
-        from_status=old_status,
-        to_status="assigned",
-        changed_by=actor_id,
-        actor_role=actor_role,
-        reason=reason,
-        metadata={"collector_id": collector_user.id, "attempt": previous_attempts + 1},
-    )
-    record_audit_log(
-        db,
-        actor_id=actor_id,
-        actor_role=actor_role,
-        action="collector_assigned",
-        entity_type="assignment",
-        entity_id=pickup.id,
-        details={"collector_id": collector_user.id, "reason": reason},
-    )
-    create_notification(
-        db,
-        user_id=collector_user.id,
-        title=f"New pickup assigned: {pickup.request_code}",
-        body=f"{pickup.item_name} ({pickup.category}) in {pickup.city} on {pickup.preferred_date}.",
-        notification_type="assignment",
-        related_entity_type="pickup_request",
-        related_entity_id=pickup.id,
-    )
-    create_notification(
-        db,
-        user_id=pickup.customer_id,
-        title=f"Collector assigned for {pickup.request_code}",
-        body="A verified EcoTrace collector has been assigned to your pickup request.",
-        notification_type="status_update",
-        related_entity_type="pickup_request",
-        related_entity_id=pickup.id,
-    )
-
     try:
+        record_status_change(
+            db,
+            pickup_request_id=pickup.id,
+            from_status=old_status,
+            to_status="assigned",
+            changed_by=actor_id,
+            actor_role=actor_role,
+            reason=reason,
+            metadata={"collector_id": collector_id_str, "attempt": previous_attempts + 1},
+        )
+        record_audit_log(
+            db,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            action="collector_assigned",
+            entity_type="assignment",
+            entity_id=pickup.id,
+            details={"collector_id": collector_id_str, "reason": reason},
+        )
+        create_notification(
+            db,
+            user_id=collector_id_str,
+            title=f"New pickup assigned: {pickup.request_code}",
+            body=f"{pickup.item_name} ({pickup.category}) in {pickup.city} on {pickup.preferred_date}.",
+            notification_type="assignment",
+            related_entity_type="pickup_request",
+            related_entity_id=pickup.id,
+        )
+        create_notification(
+            db,
+            user_id=pickup.customer_id,
+            title=f"Collector assigned for {pickup.request_code}",
+            body="A verified EcoTrace collector has been assigned to your pickup request.",
+            notification_type="status_update",
+            related_entity_type="pickup_request",
+            related_entity_id=pickup.id,
+        )
+
         db.commit()
         db.refresh(assignment)
         return assignment
@@ -240,3 +264,7 @@ def auto_assign_collector(
             .filter(Assignment.pickup_request_id == pickup.id, Assignment.is_active.is_(True))
             .first()
         )
+    except Exception:
+        # Roll back assignment, pickup status, notifications, AND active_workload increment together
+        db.rollback()
+        raise

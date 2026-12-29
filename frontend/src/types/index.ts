@@ -236,6 +236,9 @@ export interface AiChatMessageItem {
   role: 'user' | 'assistant';
   content: string;
   provider?: string;
+  errorType?: string | null;
+  retryText?: string;
+  retryViaVoice?: boolean;
   suggested_actions?: AiSuggestedAction[];
   disclaimer?: string | null;
   timestamp: string;

@@ -42,10 +42,13 @@ export function AdminRequestsPage() {
   const [collectors, setCollectors] = useState<any[]>([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalRecords, setTotalRecords] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [busyPickupId, setBusyPickupId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
@@ -53,9 +56,28 @@ export function AdminRequestsPage() {
   const [selectedCollectorId, setSelectedCollectorId] = useState('');
   const [assignReason, setAssignReason] = useState('');
   const [assigning, setAssigning] = useState(false);
+  const [rejectModalPickup, setRejectModalPickup] = useState<any | null>(null);
+  const [rejectReason, setRejectReason] = useState('Rejected after admin review');
+  const [rejecting, setRejecting] = useState(false);
   const [historyData, setHistoryData] = useState<any | null>(null);
 
-  const load = async (targetPage = page, targetStatus = statusFilter, targetSearch = searchTerm) => {
+  const loadCollectors = async () => {
+    if (isPreviewMode) return;
+    try {
+      const cols = await apiRequest<any[]>('/admin/collectors');
+      setCollectors(cols.filter((c) => c.is_approved));
+    } catch {
+      // Non-fatal; Assign action will report if unavailable
+    }
+  };
+
+  const load = async (
+    targetPage = page,
+    targetStatus = statusFilter,
+    targetSearch = searchTerm,
+    targetDateFrom = dateFrom,
+    targetDateTo = dateTo
+  ) => {
     if (isPreviewMode) {
       setRequests(SAMPLE_PICKUPS);
       setTotalRecords(SAMPLE_PICKUPS.length);
@@ -72,12 +94,10 @@ export function AdminRequestsPage() {
       });
       if (targetStatus) qs.set('status', targetStatus);
       if (targetSearch.trim()) qs.set('search', targetSearch.trim());
-      const [res, cols] = await Promise.all([
-        apiRequest<PaginatedResponse<any>>(`/admin/requests?${qs.toString()}`),
-        apiRequest<any[]>('/admin/collectors').catch(() => []),
-      ]);
+      if (targetDateFrom) qs.set('date_from', targetDateFrom);
+      if (targetDateTo) qs.set('date_to', targetDateTo);
+      const res = await apiRequest<PaginatedResponse<any>>(`/admin/requests?${qs.toString()}`);
       setRequests(res.items);
-      setCollectors(cols.filter((c) => c.is_approved));
       setPage(res.page);
       setTotalPages(res.total_pages);
       setTotalRecords(res.total_records);
@@ -88,9 +108,19 @@ export function AdminRequestsPage() {
       setLoading(false);
     }
   };
+
   useEffect(() => {
-    load(1, statusFilter, searchTerm);
+    load(1, statusFilter, searchTerm, dateFrom, dateTo);
+    loadCollectors();
   }, [isPreviewMode]);
+
+  const resetFilters = () => {
+    setStatusFilter('');
+    setSearchTerm('');
+    setDateFrom('');
+    setDateTo('');
+    load(1, '', '', '', '');
+  };
 
   const viewPhoto = async (pickupId: string) => {
     setError(null);
@@ -114,7 +144,7 @@ export function AdminRequestsPage() {
 
   const submitAssign = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!assignModalPickup || !selectedCollectorId) return;
+    if (!assignModalPickup || !selectedCollectorId || assigning) return;
     setAssigning(true);
     setError(null);
     try {
@@ -128,7 +158,7 @@ export function AdminRequestsPage() {
       setFeedback(`Collector assigned to ${assignModalPickup.request_code}.`);
       setAssignModalPickup(null);
       setAssignReason('');
-      await load(page, statusFilter, searchTerm);
+      await Promise.all([load(page, statusFilter, searchTerm, dateFrom, dateTo), loadCollectors()]);
     } catch (err: any) {
       setError(err?.message || 'Assignment failed.');
     } finally {
@@ -136,21 +166,65 @@ export function AdminRequestsPage() {
     }
   };
 
-  const act = async (id: string, action: 'approve' | 'reject') => {
+  const approvePickup = async (id: string) => {
     if (isPreviewMode) {
-      setFeedback(`Sample Preview: '${action}' action validated locally.`);
+      setFeedback("Sample Preview: 'approve' action validated locally.");
       return;
     }
+    if (busyPickupId) return;
+    setBusyPickupId(id);
     setError(null);
+    setFeedback(null);
     try {
-      await apiRequest(`/admin/pickups/${id}/${action}`, {
-        method: 'POST',
-        body: action === 'reject' ? JSON.stringify({ reason: 'Rejected after admin review' }) : undefined,
-      });
-      setFeedback(`Request ${action}d.`);
-      await load(page, statusFilter, searchTerm);
+      const res = await apiRequest<{ status: string; assigned: boolean; message?: string }>(
+        `/admin/pickups/${id}/approve`,
+        { method: 'POST' }
+      );
+      setFeedback(
+        res.message ||
+          (res.assigned
+            ? 'Request approved and assigned to an eligible collector.'
+            : 'Request approved, but no eligible collector matched automatically. Use Assign to select a collector manually.')
+      );
+      await Promise.all([load(page, statusFilter, searchTerm, dateFrom, dateTo), loadCollectors()]);
     } catch (err: any) {
-      setError(err?.message || 'Action failed.');
+      setError(err?.message || 'Approval failed.');
+    } finally {
+      setBusyPickupId(null);
+    }
+  };
+
+  const submitReject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectModalPickup || rejecting) return;
+    const trimmedReason = rejectReason.trim();
+    if (trimmedReason.length < 3) {
+      setError('Please enter a rejection reason (minimum 3 characters).');
+      return;
+    }
+    if (isPreviewMode) {
+      setFeedback("Sample Preview: 'reject' action validated locally.");
+      setRejectModalPickup(null);
+      return;
+    }
+    setRejecting(true);
+    setBusyPickupId(rejectModalPickup.id);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/admin/pickups/${rejectModalPickup.id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: trimmedReason }),
+      });
+      setFeedback(`Request ${rejectModalPickup.request_code} rejected.`);
+      setRejectModalPickup(null);
+      setRejectReason('Rejected after admin review');
+      await load(page, statusFilter, searchTerm, dateFrom, dateTo);
+    } catch (err: any) {
+      setError(err?.message || 'Rejection failed.');
+    } finally {
+      setRejecting(false);
+      setBusyPickupId(null);
     }
   };
 
@@ -161,22 +235,24 @@ export function AdminRequestsPage() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            load(1, statusFilter, searchTerm);
+            load(1, statusFilter, searchTerm, dateFrom, dateTo);
           }}
           className="flex flex-wrap gap-2 items-center"
         >
           <input
-            placeholder="Search code, item, city..."
+            aria-label="Search pickup requests"
+            placeholder="Search code, item, customer, city..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="h-10 px-3 rounded-[12px] border border-eco-border text-sm bg-white"
           />
           <select
+            aria-label="Filter pickup status"
             value={statusFilter}
             onChange={(e) => {
               const next = e.target.value;
               setStatusFilter(next);
-              load(1, next, searchTerm);
+              load(1, next, searchTerm, dateFrom, dateTo);
             }}
             className="h-10 px-3 rounded-[12px] border border-eco-border text-sm bg-white"
           >
@@ -192,11 +268,38 @@ export function AdminRequestsPage() {
             <option value="processed">Processed</option>
             <option value="rejected">Rejected</option>
           </select>
+          <input
+            type="date"
+            aria-label="From date"
+            value={dateFrom}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDateFrom(next);
+              load(1, statusFilter, searchTerm, next, dateTo);
+            }}
+            className="h-10 px-3 rounded-[12px] border border-eco-border text-sm bg-white"
+          />
+          <input
+            type="date"
+            aria-label="To date"
+            value={dateTo}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDateTo(next);
+              load(1, statusFilter, searchTerm, dateFrom, next);
+            }}
+            className="h-10 px-3 rounded-[12px] border border-eco-border text-sm bg-white"
+          />
           <Button type="submit" size="sm" variant="outline">Filter</Button>
+          {(statusFilter || searchTerm || dateFrom || dateTo) && (
+            <Button type="button" size="sm" variant="ghost" onClick={resetFilters}>
+              Reset
+            </Button>
+          )}
         </form>
       </div>
       {feedback && <div className="p-3 rounded-[12px] bg-[#E5F7ED] text-eco-primary text-sm font-semibold">{feedback}</div>}
-      {error && <ErrorState message={error} onRetry={() => load(page, statusFilter, searchTerm)} />}
+      {error && <ErrorState message={error} onRetry={() => load(page, statusFilter, searchTerm, dateFrom, dateTo)} />}
       <Card>
         {loading ? (
           <LoadingSpinner label="Loading requests..." />
@@ -232,11 +335,16 @@ export function AdminRequestsPage() {
                       {r.photo_url && !isPreviewMode && (
                         <Button size="sm" variant="outline" onClick={() => viewPhoto(r.id)}>Photo</Button>
                       )}
-                      {['approved', 'assignment_failed', 'assigned'].includes(r.status) && collectors.length > 0 && !isPreviewMode && (
+                      {['approved', 'assignment_failed', 'assigned'].includes(r.status) && !isPreviewMode && (
                         <Button
                           size="sm"
                           variant="outline"
+                          disabled={busyPickupId === r.id}
                           onClick={() => {
+                            if (collectors.length === 0) {
+                              setError('No approved collectors are available yet. Approve a collector first under Collectors & Users.');
+                              return;
+                            }
                             setAssignModalPickup(r);
                             setSelectedCollectorId(r.assigned_collector_id || collectors[0]?.user_id || '');
                           }}
@@ -246,8 +354,25 @@ export function AdminRequestsPage() {
                       )}
                       {['pending', 'needs_review', 'assignment_failed'].includes(r.status) && (
                         <>
-                          <Button size="sm" onClick={() => act(r.id, 'approve')}>Approve</Button>
-                          <Button size="sm" variant="outline" onClick={() => act(r.id, 'reject')}>Reject</Button>
+                          <Button
+                            size="sm"
+                            loading={busyPickupId === r.id}
+                            disabled={Boolean(busyPickupId)}
+                            onClick={() => approvePickup(r.id)}
+                          >
+                            Approve
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={Boolean(busyPickupId)}
+                            onClick={() => {
+                              setRejectReason('Rejected after admin review');
+                              setRejectModalPickup(r);
+                            }}
+                          >
+                            Reject
+                          </Button>
                         </>
                       )}
                     </div>
@@ -255,10 +380,33 @@ export function AdminRequestsPage() {
                 },
               ]}
             />
-            <Pagination page={page} totalPages={totalPages} totalRecords={totalRecords} onPageChange={(next) => load(next, statusFilter, searchTerm)} />
+            <Pagination page={page} totalPages={totalPages} totalRecords={totalRecords} onPageChange={(next) => load(next, statusFilter, searchTerm, dateFrom, dateTo)} />
           </>
         )}
       </Card>
+
+      <Modal
+        open={Boolean(rejectModalPickup)}
+        onClose={() => !rejecting && setRejectModalPickup(null)}
+        title={`Reject Pickup Request: ${rejectModalPickup?.request_code || ''}`}
+      >
+        <form onSubmit={submitReject} className="space-y-4">
+          <Input
+            label="Rejection reason"
+            required
+            minLength={3}
+            placeholder="Explain why this pickup request was rejected"
+            value={rejectReason}
+            onChange={(e) => setRejectReason(e.target.value)}
+          />
+          <div className="flex justify-end gap-3">
+            <Button type="button" variant="outline" disabled={rejecting} onClick={() => setRejectModalPickup(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" loading={rejecting}>Confirm Rejection</Button>
+          </div>
+        </form>
+      </Modal>
 
       <Modal open={Boolean(photoPreviewUrl)} onClose={() => setPhotoPreviewUrl(null)} title="Uploaded Item Photo (Private Signed URL)">
         {photoPreviewUrl && (
@@ -327,6 +475,7 @@ export function AdminCollectorsPage() {
   const [userTotalPages, setUserTotalPages] = useState(1);
   const [userTotalRecords, setUserTotalRecords] = useState(0);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [editingUser, setEditingUser] = useState<any | null>(null);
@@ -390,38 +539,50 @@ export function AdminCollectorsPage() {
   }, [isPreviewMode]);
 
   const approveCollector = async (userId: string) => {
-    if (isPreviewMode) return;
+    if (isPreviewMode || busyUserId) return;
+    setBusyUserId(userId);
     setErrMsg(null);
+    setMsg(null);
     try {
       await apiRequest(`/admin/collectors/${userId}/approve`, { method: 'POST' });
       setMsg('Collector approved and eligible for auto-assignment.');
       await load(userPage, userSearch, userRoleFilter);
     } catch (err: any) {
       setErrMsg(err?.message || 'Approval failed.');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
   const rejectCollector = async (userId: string) => {
-    if (isPreviewMode) return;
+    if (isPreviewMode || busyUserId) return;
+    setBusyUserId(userId);
     setErrMsg(null);
+    setMsg(null);
     try {
       await apiRequest(`/admin/collectors/${userId}/reject`, { method: 'POST' });
       setMsg('Collector application marked unapproved.');
       await load(userPage, userSearch, userRoleFilter);
     } catch (err: any) {
       setErrMsg(err?.message || 'Rejection failed.');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
   const toggleUserActive = async (userId: string) => {
-    if (isPreviewMode) return;
+    if (isPreviewMode || busyUserId) return;
+    setBusyUserId(userId);
     setErrMsg(null);
+    setMsg(null);
     try {
       const res = await apiRequest<{ is_active: boolean }>(`/admin/users/${userId}/toggle-active`, { method: 'POST' });
       setMsg(`User status updated: ${res.is_active ? 'Active' : 'Deactivated'}.`);
-      await load(userPage);
+      await load(userPage, userSearch, userRoleFilter);
     } catch (err: any) {
       setErrMsg(err?.message || 'Could not update user status.');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
@@ -486,16 +647,32 @@ export function AdminCollectorsPage() {
                 r.is_approved ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusBadge status="verified" />
-                    <Button size="sm" variant="outline" onClick={() => rejectCollector(r.user_id)}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={busyUserId === r.user_id}
+                      disabled={Boolean(busyUserId)}
+                      onClick={() => rejectCollector(r.user_id)}
+                    >
                       Revoke
                     </Button>
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" onClick={() => approveCollector(r.user_id)}>
+                    <Button
+                      size="sm"
+                      loading={busyUserId === r.user_id}
+                      disabled={Boolean(busyUserId)}
+                      onClick={() => approveCollector(r.user_id)}
+                    >
                       Approve
                     </Button>
-                    <Button size="sm" variant="outline" onClick={() => rejectCollector(r.user_id)}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(busyUserId)}
+                      onClick={() => rejectCollector(r.user_id)}
+                    >
                       Reject
                     </Button>
                   </div>
@@ -537,6 +714,20 @@ export function AdminCollectorsPage() {
               <option value="admin">Admin</option>
             </select>
             <Button type="submit" size="sm" variant="outline">Search</Button>
+            {(userSearch || userRoleFilter) && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setUserSearch('');
+                  setUserRoleFilter('');
+                  load(1, '', '');
+                }}
+              >
+                Reset
+              </Button>
+            )}
           </form>
         </div>
         {loadingUsers ? (
@@ -613,6 +804,8 @@ export function AdminRecyclersPage() {
   const [recyclers, setRecyclers] = useState<any[]>([]);
   const [certs, setCerts] = useState<any[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [newEmail, setNewEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newName, setNewName] = useState('');
@@ -631,12 +824,17 @@ export function AdminRecyclersPage() {
       ]);
       return;
     }
-    const [r, c] = await Promise.all([
-      apiRequest<any[]>('/admin/recyclers').catch(() => []),
-      apiRequest<any[]>('/admin/certificates').catch(() => []),
-    ]);
-    setRecyclers(r);
-    setCerts(c);
+    setErrMsg(null);
+    try {
+      const [r, c] = await Promise.all([
+        apiRequest<any[]>('/admin/recyclers'),
+        apiRequest<any[]>('/admin/certificates'),
+      ]);
+      setRecyclers(r);
+      setCerts(c);
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed to load recyclers or certificates.');
+    }
   };
 
   useEffect(() => {
@@ -644,17 +842,35 @@ export function AdminRecyclersPage() {
   }, [isPreviewMode]);
 
   const authorizeFacility = async (id: string) => {
-    if (isPreviewMode) return;
-    await apiRequest(`/admin/recyclers/${id}/authorize`, { method: 'POST' });
-    setMsg('Recycler facility authorized.');
-    await load();
+    if (isPreviewMode || busyActionId) return;
+    setBusyActionId(id);
+    setErrMsg(null);
+    setMsg(null);
+    try {
+      await apiRequest(`/admin/recyclers/${id}/authorize`, { method: 'POST' });
+      setMsg('Recycler facility authorized.');
+      await load();
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed to authorize recycler facility.');
+    } finally {
+      setBusyActionId(null);
+    }
   };
 
   const rejectFacility = async (id: string) => {
-    if (isPreviewMode) return;
-    await apiRequest(`/admin/recyclers/${id}/reject`, { method: 'POST' });
-    setMsg('Recycler facility authorization revoked.');
-    await load();
+    if (isPreviewMode || busyActionId) return;
+    setBusyActionId(id);
+    setErrMsg(null);
+    setMsg(null);
+    try {
+      await apiRequest(`/admin/recyclers/${id}/reject`, { method: 'POST' });
+      setMsg('Recycler facility authorization revoked.');
+      await load();
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed to revoke recycler authorization.');
+    } finally {
+      setBusyActionId(null);
+    }
   };
 
   const provisionRecycler = async (e: React.FormEvent) => {
@@ -663,6 +879,8 @@ export function AdminRecyclersPage() {
       setMsg('Sample Preview: Recycler provisioning requires live Admin backend.');
       return;
     }
+    setErrMsg(null);
+    setMsg(null);
     try {
       await apiRequest('/admin/recyclers', {
         method: 'POST',
@@ -685,7 +903,7 @@ export function AdminRecyclersPage() {
       setMsg('Authorized recycler facility provisioned.');
       await load();
     } catch (err: any) {
-      setMsg(err?.message || 'Failed to provision recycler.');
+      setErrMsg(err?.message || 'Failed to provision recycler.');
     }
   };
 
@@ -694,18 +912,29 @@ export function AdminRecyclersPage() {
       setMsg(`Sample Preview: Only Admin can mark certificate '${decision}'.`);
       return;
     }
-    await apiRequest(`/admin/certificates/${id}/verify`, {
-      method: 'POST',
-      body: JSON.stringify({ decision, verification_notes: `Reviewed by Admin (${decision})` }),
-    });
-    setMsg(`Certificate ${decision}.`);
-    await load();
+    if (busyActionId) return;
+    setBusyActionId(id);
+    setErrMsg(null);
+    setMsg(null);
+    try {
+      await apiRequest(`/admin/certificates/${id}/verify`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, verification_notes: `Reviewed by Admin (${decision})` }),
+      });
+      setMsg(`Certificate ${decision}.`);
+      await load();
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed to update certificate verification status.');
+    } finally {
+      setBusyActionId(null);
+    }
   };
 
   return (
     <div className="space-y-6">
       <h1 className="text-2xl sm:text-3xl font-extrabold text-eco-dark">Recyclers & Certificate Verification</h1>
       {msg && <div className="p-3 rounded-[12px] bg-[#E5F7ED] text-eco-primary text-sm font-semibold">{msg}</div>}
+      {errMsg && <ErrorState message={errMsg} onRetry={load} />}
 
       <Card className="space-y-4">
         <h2 className="text-lg font-bold text-eco-dark">Provision Authorized Recycler</h2>
@@ -737,12 +966,34 @@ export function AdminRecyclersPage() {
                 r.is_authorized ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusBadge status="verified" />
-                    <Button size="sm" variant="outline" onClick={() => rejectFacility(r.id)}>Revoke</Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={busyActionId === r.id}
+                      disabled={Boolean(busyActionId)}
+                      onClick={() => rejectFacility(r.id)}
+                    >
+                      Revoke
+                    </Button>
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" onClick={() => authorizeFacility(r.id)}>Authorize</Button>
-                    <Button size="sm" variant="outline" onClick={() => rejectFacility(r.id)}>Reject</Button>
+                    <Button
+                      size="sm"
+                      loading={busyActionId === r.id}
+                      disabled={Boolean(busyActionId)}
+                      onClick={() => authorizeFacility(r.id)}
+                    >
+                      Authorize
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(busyActionId)}
+                      onClick={() => rejectFacility(r.id)}
+                    >
+                      Reject
+                    </Button>
                   </div>
                 ),
             },

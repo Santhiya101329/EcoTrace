@@ -990,3 +990,182 @@ def test_bootstrap_admin_403_causes_and_token_normalization(client, db, monkeypa
     assert r_ok.json()["user"]["role"] == "admin"
     assert r_ok.json()["user"]["email"] == "norm_admin@test.dev"
 
+
+def test_audit_uuid_serialization_and_assignment_rollback_atomicity(client, db, seeded_actors, monkeypatch):
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+    from enum import Enum
+    import uuid
+    import pytest
+    from app.models.entities import Assignment, AuditLog, CollectorProfile, PickupRequest, PickupStatusHistory
+    from app.repositories.audit_repo import record_audit_log, record_status_change
+    from app.services import assignment_engine as ae_mod
+
+    class SampleStage(str, Enum):
+        ASSIGNED = "assigned"
+
+    cust = seeded_actors["customer"]
+    col1 = seeded_actors["collector1"]
+
+    # Create pickup to test status history + audit log with actual uuid.UUID instances
+    pk_res = client.post(
+        "/api/pickups",
+        json=_sample_pickup(seeded_actors["tomorrow"], item_name="UuidAuditMonitor"),
+        headers=seeded_actors["headers"]["customer"],
+    )
+    assert pk_res.status_code == 201
+    pickup_id = pk_res.json()["id"]
+
+    u_actor = uuid.UUID(cust.id)
+    u_entity = uuid.UUID(pickup_id)
+    u_collector = uuid.UUID(col1.id)
+    entry = record_audit_log(
+        db,
+        actor_id=u_actor,
+        actor_role="admin",
+        action="uuid_nested_payload_check",
+        entity_type="assignment",
+        entity_id=u_entity,
+        details={
+            "collector_id": u_collector,
+            "nested": [{"ids": (u_actor, u_entity), "stage": SampleStage.ASSIGNED}],
+            "when": datetime(2026, 12, 29, 10, 30, tzinfo=timezone.utc),
+            "day": date(2026, 12, 29),
+            "weight": Decimal("3.25"),
+        },
+    )
+    hist = record_status_change(
+        db,
+        pickup_request_id=u_entity,
+        from_status="approved",
+        to_status="assigned",
+        changed_by=u_actor,
+        actor_role="admin",
+        metadata={"collector_id": u_collector},
+    )
+    db.commit()
+    db.refresh(entry)
+    db.refresh(hist)
+    assert entry.actor_id == str(u_actor)
+    assert entry.entity_id == str(u_entity)
+    assert entry.details_json["collector_id"] == str(u_collector)
+    assert entry.details_json["nested"][0]["stage"] == "assigned"
+    assert entry.details_json["weight"] == 3.25
+    assert hist.metadata_json["collector_id"] == str(u_collector)
+
+    # Simulate an audit persistence crash inside auto_assign_collector -> workload + assignment must rollback cleanly
+    db.query(Assignment).delete()
+    db.query(CollectorProfile).update({"active_workload": 0})
+    pickup_obj = db.query(PickupRequest).filter(PickupRequest.id == pickup_id).first()
+    pickup_obj.status = "approved"
+    db.commit()
+
+    def failing_audit(*args, **kwargs):
+        raise RuntimeError("Simulated audit write error")
+
+    monkeypatch.setattr(ae_mod, "record_audit_log", failing_audit)
+    with pytest.raises(RuntimeError):
+        ae_mod.auto_assign_collector(db, pickup_obj, actor_id=cust.id, actor_role="admin")
+
+    db.expire_all()
+    prof = db.query(CollectorProfile).filter(CollectorProfile.user_id == col1.id).first()
+    assert prof.active_workload == 0
+    assert db.query(Assignment).filter(Assignment.pickup_request_id == pickup_id, Assignment.is_active.is_(True)).count() == 0
+    assert db.query(PickupRequest).filter(PickupRequest.id == pickup_id).first().status == "approved"
+
+
+def test_admin_filters_reject_guards_and_gemini_normalization(client, db, seeded_actors, monkeypatch):
+    from app.core.config import settings
+    from app.core.rate_limit import rate_limiter
+
+    hdr_cust = seeded_actors["headers"]["customer"]
+    hdr_admin = seeded_actors["headers"]["admin"]
+    tomorrow = seeded_actors["tomorrow"]
+
+    # Create pickup needing review so Admin must approve/reject manually
+    p_rev = client.post(
+        "/api/pickups",
+        json=_sample_pickup(tomorrow, item_name="Smart TV OLED", category="Laptop"),
+        headers=hdr_cust,
+    ).json()
+    p_rev_id = p_rev["id"]
+    assert p_rev["status"] == "needs_review"
+
+    # Admin filters by date + customer email search
+    res_search = client.get(
+        f"/api/admin/requests?paginated=true&search=cust1@test.dev&date_from={tomorrow}&date_to={tomorrow}",
+        headers=hdr_admin,
+    )
+    assert res_search.status_code == 200
+    assert res_search.json()["total_records"] >= 1
+
+    # Blank reject reason rejected with 422
+    assert (
+        client.post(f"/api/admin/pickups/{p_rev_id}/reject", json={"reason": "   "}, headers=hdr_admin).status_code
+        == 422
+    )
+
+    # Admin rejects request with valid reason -> persisted; duplicate reject returns 409
+    rej_ok = client.post(
+        f"/api/admin/pickups/{p_rev_id}/reject",
+        json={"reason": "Duplicate or mismatched item image"},
+        headers=hdr_admin,
+    )
+    assert rej_ok.status_code == 200
+    assert rej_ok.json()["status"] == "rejected"
+    assert (
+        client.post(
+            f"/api/admin/pickups/{p_rev_id}/reject",
+            json={"reason": "Second reject attempt"},
+            headers=hdr_admin,
+        ).status_code
+        == 409
+    )
+
+    # Gemini blanks/oversized rejected cleanly; 404 model falls back cleanly + history normalized
+    rate_limiter.reset()
+    assert client.post("/api/ai/chat", json={"message": "   ", "language": "en"}).status_code == 422
+    assert client.post("/api/ai/chat", json={"message": "x" * 1001, "language": "en"}).status_code == 422
+
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key")
+    monkeypatch.setattr(settings, "gemini_model", "gemini-2.0-flash")
+
+    captured_calls = []
+
+    class RespMock:
+        def __init__(self, status_code, data=None):
+            self.status_code = status_code
+            self._data = data or {}
+
+        def json(self):
+            return self._data
+
+    async def fake_post(self, url, params=None, json=None):
+        captured_calls.append((url, json))
+        if "gemini-2.0-flash" in url:
+            return RespMock(404, {"error": {"message": "Model not found"}})
+        return RespMock(200, {"candidates": [{"content": {"parts": [{"text": "EcoTrace assigns approved collectors via Haversine distance."}]}}]})
+
+    with patch("app.services.gemini_service.httpx.AsyncClient.post", new=fake_post):
+        chat_res = client.post(
+            "/api/ai/chat",
+            json={
+                "message": "How are collectors assigned?",
+                "language": "en",
+                "history": [
+                    {"role": "assistant", "content": "Hello! I'm EcoTrace AI Assistant."},
+                    {"role": "user", "content": "How are collectors assigned?"},
+                ],
+            },
+            headers=hdr_cust,
+        )
+    assert chat_res.status_code == 200
+    body = chat_res.json()
+    assert body["provider"] == "gemini"
+    assert body["model"] == "gemini-2.5-flash"
+    assert len(captured_calls) == 2
+    sent_contents = captured_calls[-1][1]["contents"]
+    assert len(sent_contents) == 1
+    assert sent_contents[0]["role"] == "user"
+
+

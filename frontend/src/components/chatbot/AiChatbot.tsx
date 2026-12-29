@@ -58,6 +58,8 @@ export function AiChatbot() {
   const [voiceMode, setVoiceMode] = useState(false);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [aiStatus, setAiStatus] = useState<'unknown' | 'configured' | 'unconfigured'>('unknown');
+  const [inputNotice, setInputNotice] = useState<string | null>(null);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<AiSuggestedAction | null>(null);
   const [messages, setMessages] = useState<AiChatMessageItem[]>([
     { role: 'assistant', content: WELCOME_MSG, timestamp: new Date().toISOString() },
@@ -72,18 +74,44 @@ export function AiChatbot() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, loading, open]);
 
-  const sendMessage = async (rawText: string, viaVoice = false) => {
-    const trimmed = rawText.trim();
-    if (!trimmed || loading) return;
+  useEffect(() => {
+    if (!open || aiStatus !== 'unknown') return;
+    apiRequest<{ status: string; key_present?: boolean }>('/ai/health', { timeoutMs: 12000 })
+      .then((res) => {
+        setAiStatus(res.status === 'configured' || res.key_present ? 'configured' : 'unconfigured');
+      })
+      .catch(() => {
+        // Keep unknown so user can still submit & receive live error/retry UI
+      });
+  }, [open, aiStatus]);
 
-    const userMsg: AiChatMessageItem = {
-      role: 'user',
-      content: trimmed,
-      timestamp: new Date().toISOString(),
-    };
-    const nextHistory = [...messages.slice(-8), userMsg];
-    setMessages((prev) => [...prev, userMsg]);
-    setInput('');
+  const sendMessage = async (rawText: string, viaVoice = false, isRetry = false) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      setInputNotice('Please enter a question before sending.');
+      return;
+    }
+    if (trimmed.length > 1000) {
+      setInputNotice('Message is too long (maximum 1000 characters). Please shorten it.');
+      return;
+    }
+    if (loading) return;
+
+    setInputNotice(null);
+    const priorHistory = messages
+      .filter((m) => m.content !== WELCOME_MSG && m.provider !== 'offline' && !m.errorType)
+      .slice(-8)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    if (!isRetry) {
+      const userMsg: AiChatMessageItem = {
+        role: 'user',
+        content: trimmed,
+        timestamp: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      setInput('');
+    }
     setLoading(true);
 
     try {
@@ -92,12 +120,12 @@ export function AiChatbot() {
         ? {
             transcript: trimmed,
             language,
-            history: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+            history: priorHistory,
           }
         : {
             message: trimmed,
             language,
-            history: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+            history: priorHistory,
           };
 
       const res = await apiRequest<{
@@ -105,26 +133,38 @@ export function AiChatbot() {
         provider: string;
         suggested_actions?: AiSuggestedAction[];
         disclaimer?: string | null;
+        error_type?: string | null;
       }>(endpoint, {
         method: 'POST',
+        timeoutMs: 25000,
         body: JSON.stringify(bodyPayload),
       });
+
+      if (res.provider === 'unconfigured' || res.error_type === 'unconfigured') {
+        setAiStatus('unconfigured');
+      } else if (!res.error_type && res.provider === 'gemini') {
+        setAiStatus('configured');
+      }
 
       const botMsg: AiChatMessageItem = {
         role: 'assistant',
         content: res.reply,
         provider: res.provider,
+        errorType: res.error_type || (res.provider === 'unconfigured' ? 'unconfigured' : null),
+        retryText: res.error_type && res.error_type !== 'unconfigured' ? trimmed : undefined,
+        retryViaVoice: viaVoice,
         suggested_actions: res.suggested_actions || [],
         disclaimer: res.disclaimer,
         timestamp: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, botMsg]);
 
-      if (viaVoice && speech.isSynthesisSupported) {
+      if (viaVoice && speech.isSynthesisSupported && !res.error_type) {
         speech.speak(res.reply);
       }
-    } catch {
+    } catch (err: any) {
       const fallbackText =
+        err?.message ||
         'Could not reach the EcoTrace AI backend right now. All core EcoTrace dashboards, booking, and tracking pages remain fully usable.';
       setMessages((prev) => [
         ...prev,
@@ -132,7 +172,10 @@ export function AiChatbot() {
           role: 'assistant',
           content: fallbackText,
           provider: 'offline',
-          disclaimer: 'Backend AI endpoint unavailable — try again later.',
+          errorType: 'network_error',
+          retryText: trimmed,
+          retryViaVoice: viaVoice,
+          disclaimer: 'AI request failed — click Retry to send again.',
           timestamp: new Date().toISOString(),
         },
       ]);
@@ -271,6 +314,13 @@ export function AiChatbot() {
             </div>
           </div>
 
+          {/* Unconfigured server warning */}
+          {aiStatus === 'unconfigured' && (
+            <div className="px-3.5 py-2 text-[11px] font-medium bg-[#FFF7E6] text-eco-warning border-b border-[#F0D599]">
+              Gemini API key is not yet configured on the backend server. Core EcoTrace workflows remain fully operational.
+            </div>
+          )}
+
           {/* Voice status / error feedback */}
           {(speech.isListening || speech.isSpeaking || speech.speechError) && (
             <div
@@ -308,6 +358,8 @@ export function AiChatbot() {
                   className={`max-w-[85%] rounded-[14px] px-3.5 py-2.5 text-sm leading-relaxed border ${
                     msg.role === 'user'
                       ? 'bg-eco-dark text-white border-eco-dark'
+                      : msg.errorType
+                      ? 'bg-[#FFF7E6] text-eco-dark border-[#F0D599]'
                       : 'bg-[#E5F7ED] text-eco-dark border-[#B7E4CC]'
                   }`}
                 >
@@ -316,6 +368,17 @@ export function AiChatbot() {
                     <p className="text-[10px] text-eco-muted mt-1.5 pt-1.5 border-t border-eco-border/60">
                       {msg.disclaimer}
                     </p>
+                  )}
+                  {msg.retryText && (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => sendMessage(msg.retryText!, Boolean(msg.retryViaVoice), true)}
+                      className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-eco-primary hover:underline disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Retry
+                    </button>
                   )}
                 </div>
 
@@ -363,6 +426,12 @@ export function AiChatbot() {
             </div>
           )}
 
+          {inputNotice && (
+            <div className="px-3.5 py-1.5 text-xs font-medium text-eco-danger bg-[#FDECEC] border-t border-[#F2B8B5]" role="alert">
+              {inputNotice}
+            </div>
+          )}
+
           {/* Input Bar */}
           <form
             onSubmit={(e) => {
@@ -392,9 +461,11 @@ export function AiChatbot() {
             <input
               type="text"
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                setInput(e.target.value);
+                if (inputNotice) setInputNotice(null);
+              }}
               placeholder={language === 'ta' ? 'கேள்வியை தட்டச்சு செய்க...' : 'Ask EcoTrace AI...'}
-              maxLength={1000}
               aria-label="Message EcoTrace AI Assistant"
               className="flex-1 h-10 px-3.5 rounded-full border border-eco-border text-sm text-eco-dark focus:border-eco-primary focus:outline-none"
             />

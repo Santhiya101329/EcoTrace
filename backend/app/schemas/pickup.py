@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class PickupCreateRequest(BaseModel):
@@ -34,6 +34,14 @@ class PickupCancelRequest(BaseModel):
 
 class AdminRejectRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def strip_reason(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 3:
+            raise ValueError("Rejection reason must be at least 3 characters.")
+        return cleaned
 
 
 class AdminManualAssignRequest(BaseModel):

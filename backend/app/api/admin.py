@@ -1,6 +1,6 @@
 """Admin operations, queue monitoring, exception handling, certificate verification, and audit logs."""
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
@@ -29,6 +29,7 @@ from app.schemas.pickup import AdminManualAssignRequest, AdminRejectRequest
 from app.services.assignment_engine import auto_assign_collector
 from app.services.job_queue import drain_queue
 from app.services.notification_service import create_notification
+from app.utils.json_safe import as_str_id
 from app.utils.pagination import paginate_query
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
@@ -39,44 +40,61 @@ def admin_dashboard(
     current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
-    total_customers = db.query(User).filter(User.role == "customer").count()
-    total_collectors = db.query(User).filter(User.role == "collector").count()
-    total_recyclers = db.query(User).filter(User.role == "recycler").count()
+    role_counts = dict(
+        db.query(User.role, func.count(User.id)).group_by(User.role).all()
+    )
+    total_customers = int(role_counts.get("customer", 0))
+    total_collectors = int(role_counts.get("collector", 0))
+    total_recyclers = int(role_counts.get("recycler", 0))
+
     pending_collector_approvals = (
-        db.query(User)
+        db.query(func.count(User.id))
         .filter(User.role == "collector", User.is_approved.is_(False))
-        .count()
+        .scalar()
+        or 0
     )
     pending_recycler_approvals = (
-        db.query(RecyclerProfile)
+        db.query(func.count(RecyclerProfile.id))
         .filter(RecyclerProfile.is_authorized.is_(False))
-        .count()
+        .scalar()
+        or 0
     )
-    total_pickups = db.query(PickupRequest).count()
-    pending_requests = (
-        db.query(PickupRequest)
-        .filter(PickupRequest.status.in_(["pending", "needs_review"]))
-        .count()
+
+    pickup_status_counts = dict(
+        db.query(PickupRequest.status, func.count(PickupRequest.id))
+        .group_by(PickupRequest.status)
+        .all()
     )
-    active_pickups = (
-        db.query(PickupRequest)
-        .filter(PickupRequest.status.in_(["approved", "assigned", "on_the_way", "collected"]))
-        .count()
+    total_pickups = sum(int(v) for v in pickup_status_counts.values())
+    pending_requests = int(
+        pickup_status_counts.get("pending", 0) + pickup_status_counts.get("needs_review", 0)
     )
-    completed_pickups = (
-        db.query(PickupRequest)
-        .filter(PickupRequest.status.in_(["collected", "received", "processed"]))
-        .count()
+    active_pickups = int(
+        sum(pickup_status_counts.get(s, 0) for s in ("approved", "assigned", "on_the_way", "collected"))
     )
-    open_complaints = db.query(Complaint).filter(Complaint.status.in_(["open", "under_review"])).count()
-    items_processed = db.query(PickupRequest).filter(PickupRequest.status == "processed").count()
-    unassigned_count = (
-        db.query(PickupRequest)
-        .filter(PickupRequest.status.in_(["approved", "assignment_failed"]))
-        .count()
+    completed_pickups = int(
+        sum(pickup_status_counts.get(s, 0) for s in ("collected", "received", "processed"))
     )
-    open_alerts = db.query(Alert).filter(Alert.status == "open").count()
-    pending_certs = db.query(Certificate).filter(Certificate.status == "pending_verification").count()
+    items_processed = int(pickup_status_counts.get("processed", 0))
+    unassigned_count = int(
+        pickup_status_counts.get("approved", 0) + pickup_status_counts.get("assignment_failed", 0)
+    )
+
+    open_complaints = (
+        db.query(func.count(Complaint.id))
+        .filter(Complaint.status.in_(["open", "under_review"]))
+        .scalar()
+        or 0
+    )
+    open_alerts = (
+        db.query(func.count(Alert.id)).filter(Alert.status == "open").scalar() or 0
+    )
+    pending_certs = (
+        db.query(func.count(Certificate.id))
+        .filter(Certificate.status == "pending_verification")
+        .scalar()
+        or 0
+    )
 
     total_ewaste_collected_kg = (
         db.query(func.coalesce(func.sum(PickupRequest.actual_measured_weight_kg), 0.0))
@@ -89,9 +107,9 @@ def admin_dashboard(
     )
 
     recent_logs = db.query(AuditLog).order_by(AuditLog.created_at.desc()).limit(8).all()
-    actor_ids = {l.actor_id for l in recent_logs if l.actor_id}
+    actor_ids = {as_str_id(l.actor_id) for l in recent_logs if l.actor_id}
     actors_by_id = (
-        {u.id: u for u in db.query(User).filter(User.id.in_(actor_ids)).all()}
+        {as_str_id(u.id): u for u in db.query(User).filter(User.id.in_(actor_ids)).all()}
         if actor_ids
         else {}
     )
@@ -100,7 +118,9 @@ def admin_dashboard(
             "id": l.id,
             "action": l.action,
             "actor_role": l.actor_role or "system",
-            "actor_email": actors_by_id[l.actor_id].email if l.actor_id in actors_by_id else None,
+            "actor_email": actors_by_id[as_str_id(l.actor_id)].email
+            if as_str_id(l.actor_id) in actors_by_id
+            else None,
             "entity_type": l.entity_type,
             "entity_id": l.entity_id,
             "created_at": l.created_at,
@@ -108,29 +128,34 @@ def admin_dashboard(
         for l in recent_logs
     ]
 
+    job_status_counts = dict(
+        db.query(BackgroundJob.status, func.count(BackgroundJob.id))
+        .group_by(BackgroundJob.status)
+        .all()
+    )
     queue_stats = {
-        "queued": db.query(BackgroundJob).filter(BackgroundJob.status == "queued").count(),
-        "processing": db.query(BackgroundJob).filter(BackgroundJob.status == "processing").count(),
-        "completed": db.query(BackgroundJob).filter(BackgroundJob.status == "completed").count(),
-        "failed": db.query(BackgroundJob).filter(BackgroundJob.status == "failed").count(),
-        "needs_review": db.query(PickupRequest).filter(PickupRequest.status == "needs_review").count(),
+        "queued": int(job_status_counts.get("queued", 0)),
+        "processing": int(job_status_counts.get("processing", 0)),
+        "completed": int(job_status_counts.get("completed", 0)),
+        "failed": int(job_status_counts.get("failed", 0)),
+        "needs_review": int(pickup_status_counts.get("needs_review", 0)),
     }
 
     return {
         "total_customers": total_customers,
         "total_collectors": total_collectors,
         "total_recyclers": total_recyclers,
-        "pending_collector_approvals": pending_collector_approvals,
-        "pending_recycler_approvals": pending_recycler_approvals,
+        "pending_collector_approvals": int(pending_collector_approvals),
+        "pending_recycler_approvals": int(pending_recycler_approvals),
         "total_pickups": total_pickups,
         "pending_requests": pending_requests,
         "active_pickups": active_pickups,
         "completed_pickups": completed_pickups,
-        "open_complaints": open_complaints,
+        "open_complaints": int(open_complaints),
         "items_processed": items_processed,
         "unassigned_requests": unassigned_count,
-        "open_safety_alerts": open_alerts,
-        "pending_certificates": pending_certs,
+        "open_safety_alerts": int(open_alerts),
+        "pending_certificates": int(pending_certs),
         "total_ewaste_collected_kg": round(float(total_ewaste_collected_kg), 2),
         "recent_activity": recent_activity,
         "queue_stats": queue_stats,
@@ -159,6 +184,8 @@ def admin_drain_queue(
 def admin_list_requests(
     status: str | None = None,
     search: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     paginated: bool = Query(default=False),
@@ -168,16 +195,22 @@ def admin_list_requests(
     db: Session = Depends(get_db),
 ):
     query = db.query(PickupRequest).options(joinedload(PickupRequest.items))
-    if status:
-        query = query.filter(PickupRequest.status == status)
+    if status and status.strip():
+        query = query.filter(PickupRequest.status == status.strip())
+    if date_from is not None:
+        query = query.filter(PickupRequest.preferred_date >= date_from)
+    if date_to is not None:
+        query = query.filter(PickupRequest.preferred_date <= date_to)
     if search and search.strip():
         term = f"%{search.strip()}%"
-        query = query.filter(
+        query = query.outerjoin(User, User.id == PickupRequest.customer_id).filter(
             or_(
                 PickupRequest.request_code.ilike(term),
                 PickupRequest.item_name.ilike(term),
                 PickupRequest.category.ilike(term),
                 PickupRequest.city.ilike(term),
+                User.full_name.ilike(term),
+                User.email.ilike(term),
             )
         )
     ordered = query.order_by(PickupRequest.created_at.desc())
@@ -185,10 +218,10 @@ def admin_list_requests(
     def _enrich(rows: list[PickupRequest]):
         if not rows:
             return []
-        cust_ids = {p.customer_id for p in rows}
+        cust_ids = {as_str_id(p.customer_id) for p in rows if p.customer_id}
         pickup_ids = [p.id for p in rows]
         customers = (
-            {u.id: u for u in db.query(User).filter(User.id.in_(cust_ids)).all()}
+            {as_str_id(u.id): u for u in db.query(User).filter(User.id.in_(cust_ids)).all()}
             if cust_ids
             else {}
         )
@@ -197,18 +230,20 @@ def admin_list_requests(
             .filter(Assignment.pickup_request_id.in_(pickup_ids), Assignment.is_active.is_(True))
             .all()
         )
-        asg_by_pickup = {a.pickup_request_id: a for a in active_asgs}
-        col_ids = {a.collector_id for a in active_asgs if a.collector_id}
+        asg_by_pickup = {as_str_id(a.pickup_request_id): a for a in active_asgs}
+        col_ids = {as_str_id(a.collector_id) for a in active_asgs if a.collector_id}
         collectors = (
-            {u.id: u for u in db.query(User).filter(User.id.in_(col_ids)).all()}
+            {as_str_id(u.id): u for u in db.query(User).filter(User.id.in_(col_ids)).all()}
             if col_ids
             else {}
         )
         out = []
         for p in rows:
-            cust = customers.get(p.customer_id)
-            asg = asg_by_pickup.get(p.id)
-            col = collectors.get(asg.collector_id) if asg else None
+            pid = as_str_id(p.id)
+            cid = as_str_id(p.customer_id)
+            cust = customers.get(cid)
+            asg = asg_by_pickup.get(pid)
+            col = collectors.get(as_str_id(asg.collector_id)) if asg else None
             out.append(
                 {
                     "id": p.id,
@@ -322,7 +357,7 @@ def admin_approve_pickup(
         entity_type="pickup_request",
         entity_id=pickup.id,
     )
-    db.commit()
+    db.flush()
 
     assignment = auto_assign_collector(db, pickup, actor_id=current_user.id, actor_role=current_user.role)
     return {
@@ -330,6 +365,12 @@ def admin_approve_pickup(
         "status": pickup.status,
         "assigned": assignment is not None,
         "assignment_id": assignment.id if assignment else None,
+        "collector_id": assignment.collector_id if assignment else None,
+        "message": (
+            "Pickup approved and collector automatically assigned."
+            if assignment is not None
+            else "Pickup approved, but no eligible approved/available collector matched automatically. Use Assign to choose a collector manually."
+        ),
     }
 
 
@@ -343,7 +384,7 @@ def admin_reject_pickup(
     pickup = db.query(PickupRequest).filter(PickupRequest.id == pickup_id).first()
     if not pickup:
         raise HTTPException(status_code=404, detail="Pickup request not found.")
-    if pickup.status in ("collected", "received", "processed", "cancelled"):
+    if pickup.status in ("collected", "received", "processed", "cancelled", "rejected"):
         raise HTTPException(status_code=409, detail=f"Cannot reject pickup in status '{pickup.status}'.")
 
     old = pickup.status
@@ -352,6 +393,23 @@ def admin_reject_pickup(
     pickup.validation_notes = payload.reason
     for item in pickup.items:
         item.passport_status = "rejected"
+
+    active_asg = (
+        db.query(Assignment)
+        .filter(Assignment.pickup_request_id == pickup.id, Assignment.is_active.is_(True))
+        .first()
+    )
+    if active_asg:
+        active_asg.is_active = False
+        active_asg.status = "cancelled"
+        if active_asg.collector_id:
+            prof = (
+                db.query(CollectorProfile)
+                .filter(CollectorProfile.user_id == active_asg.collector_id)
+                .first()
+            )
+            if prof and prof.active_workload > 0:
+                prof.active_workload -= 1
 
     record_status_change(
         db,
@@ -381,7 +439,7 @@ def admin_reject_pickup(
         related_entity_id=pickup.id,
     )
     db.commit()
-    return {"id": pickup.id, "status": "rejected"}
+    return {"id": pickup.id, "status": "rejected", "reason": payload.reason}
 
 
 @router.post("/pickups/{pickup_id}/assign")
@@ -446,14 +504,24 @@ def admin_assign_pickup(
 
 @router.get("/collectors")
 def admin_list_collectors(
+    is_approved: bool | None = None,
+    search: str | None = None,
     current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
-    rows = (
-        db.query(CollectorProfile, User)
-        .join(User, User.id == CollectorProfile.user_id)
-        .all()
-    )
+    query = db.query(CollectorProfile, User).join(User, User.id == CollectorProfile.user_id)
+    if is_approved is not None:
+        query = query.filter(User.is_approved.is_(is_approved))
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                User.full_name.ilike(term),
+                User.email.ilike(term),
+                CollectorProfile.service_city.ilike(term),
+            )
+        )
+    rows = query.order_by(User.created_at.desc()).all()
     return [
         {
             "user_id": u.id,

@@ -168,15 +168,56 @@ def _build_system_instruction(role: str, language: str, live_context: str) -> st
         "You are EcoTrace AI Assistant for the EcoTrace Smart E-Waste Collection and Tracking Platform.\n"
         f"Current authenticated user role: {role}.\n"
         f"{lang_rule}\n"
+        "PLATFORM WORKFLOW KNOWLEDGE:\n"
+        "- Lifecycle: Customer Request -> Automated Validation -> Smart Collector Assignment (Haversine distance & workload) -> "
+        "GPS Geofence Arrival & 6-Digit OTP Handover -> Unique QR Passport -> Authorized Recycler Receipt & Processing -> Admin-Verified Digital Certificate.\n"
+        "- Roles: Customers book e-waste pickups (laptops, smartphones, TVs, appliances, batteries, cables, etc.) and track QR passports. "
+        "Collectors accept/reject assignments, navigate via map pin, verify arrival inside geofence, validate OTP, and log safety check-ins or SOS (112 India emergency). "
+        "Authorized Recyclers scan QR passports, record physical receipt/measured weight/processing notes, and upload certificates. "
+        "Admins review requests, approve collectors/recyclers, manually reassign if needed, and exclusively verify recycling certificates.\n"
         "STRICT RULES:\n"
-        "1. Never invent pickup statuses, OTPs, weights, statistics, or certificates.\n"
-        "2. Only use facts provided in LIVE_CONTEXT below; if missing, state clearly that data is unavailable.\n"
+        "1. Never invent pickup statuses, OTPs, weights, collector assignments, statistics, or certificates.\n"
+        "2. Only cite account/pickup facts explicitly provided in LIVE_CONTEXT below; if missing, state clearly that data is unavailable or ask the user to sign in.\n"
         "3. Never claim you can approve pickups, assign collectors, verify OTPs, change statuses, or verify certificates.\n"
         "4. Never guarantee emergency service response for SOS alerts; remind collectors they can call 112 in India for emergencies.\n"
         "5. Never ask customers for estimated weight during booking — weight is measured by collectors/recyclers.\n"
-        "6. Keep answers helpful, concise, and tailored to the user's role.\n"
+        "6. Keep answers helpful, accurate, and tailored to the user's role.\n"
         f"\nLIVE_CONTEXT (authorized data only):\n{live_context}\n"
     )
+
+
+def _normalize_gemini_contents(
+    history: Optional[List[AiChatMessage]],
+    current_message: str,
+    max_message_len: int,
+) -> List[Dict[str, Any]]:
+    """Build valid alternating user/model turns ending with the current user message."""
+    clean_current = current_message.strip()[:max_message_len]
+    turns: List[Dict[str, Any]] = []
+
+    raw_history = list(history or [])[-8:]
+    for idx, h in enumerate(raw_history):
+        text = (h.content or "").strip()[:1000]
+        if not text:
+            continue
+        gemini_role = "model" if h.role == "assistant" else "user"
+        # Skip trailing history entry if the client already appended the active prompt to history
+        if idx == len(raw_history) - 1 and gemini_role == "user" and text == clean_current:
+            continue
+        # Gemini requires conversation turns to start with a user message
+        if not turns and gemini_role == "model":
+            continue
+        # Merge consecutive same-role messages so roles strictly alternate
+        if turns and turns[-1]["role"] == gemini_role:
+            turns[-1]["parts"][0]["text"] += f"\n{text}"
+        else:
+            turns.append({"role": gemini_role, "parts": [{"text": text}]})
+
+    if turns and turns[-1]["role"] == "user":
+        turns[-1]["parts"][0]["text"] += f"\n{clean_current}"
+    else:
+        turns.append({"role": "user", "parts": [{"text": clean_current}]})
+    return turns
 
 
 def get_ai_health() -> Dict[str, Any]:
@@ -210,13 +251,13 @@ async def generate_ai_reply(
     live_context, live_data_used = _build_safe_live_context(db, user)
     suggested_actions = _derive_suggested_actions(message, role)
 
-    api_key = (settings.gemini_api_key or "").strip()
+    api_key = (settings.gemini_api_key or "").strip().strip('"').strip("'")
     if not api_key or api_key == "your_gemini_api_key":
         # Honest fallback message — does NOT pretend Gemini answered
         return {
             "reply": (
                 "EcoTrace AI (Gemini) is not configured yet because GEMINI_API_KEY is not set on the server. "
-                "You can continue using all EcoTrace features normally, or configure a free-tier Gemini API key in backend .env."
+                "You can continue using all EcoTrace features normally, or configure a free-tier Gemini API key in Render / backend .env."
             ),
             "provider": "unconfigured",
             "model": None,
@@ -224,40 +265,51 @@ async def generate_ai_reply(
             "role_context": role,
             "suggested_actions": [a.model_dump() for a in suggested_actions],
             "live_data_used": False,
-            "disclaimer": "Live summary unavailable while Gemini is unconfigured. Check your dashboard pages directly.",
+            "disclaimer": "Live AI unavailable while GEMINI_API_KEY is unconfigured.",
+            "error_type": "unconfigured",
         }
 
     system_instruction = _build_system_instruction(role, language, live_context)
-    contents: List[Dict[str, Any]] = []
-    for h in (history or [])[-8:]:
-        gemini_role = "model" if h.role == "assistant" else "user"
-        contents.append({"role": gemini_role, "parts": [{"text": h.content[:1000]}]})
-    contents.append({"role": "user", "parts": [{"text": message[: settings.ai_max_message_length]}]})
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent"
+    contents = _normalize_gemini_contents(history, message, settings.ai_max_message_length)
     payload = {
         "system_instruction": {"parts": [{"text": system_instruction}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 450},
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 700},
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=18.0) as client:
-            resp = await client.post(url, params={"key": api_key}, json=payload)
+    primary_model = (settings.gemini_model or "gemini-2.0-flash").strip()
+    model_candidates: List[str] = []
+    for candidate in (primary_model, "gemini-2.5-flash", "gemini-2.0-flash"):
+        if candidate and candidate not in model_candidates:
+            model_candidates.append(candidate)
 
+    used_model = primary_model
+    resp: Optional[httpx.Response] = None
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for candidate_model in model_candidates:
+                used_model = candidate_model
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
+                resp = await client.post(url, params={"key": api_key}, json=payload)
+                if resp.status_code != 404:
+                    break
+
+        assert resp is not None
         if resp.status_code == 429:
             return {
                 "reply": (
                     "The Gemini free-tier quota is temporarily exhausted. "
-                    "Please try again later. All core EcoTrace booking, tracking, and dashboard features remain available."
+                    "Please wait a moment and retry. All core EcoTrace booking, tracking, and dashboard features remain available."
                 ),
                 "provider": "gemini",
-                "model": settings.gemini_model,
+                "model": used_model,
                 "language": language,
                 "role_context": role,
                 "suggested_actions": [a.model_dump() for a in suggested_actions],
                 "live_data_used": False,
                 "disclaimer": "Quota exhausted — no billing was activated.",
+                "error_type": "quota_exceeded",
             }
         if resp.status_code in (401, 403):
             return {
@@ -266,26 +318,28 @@ async def generate_ai_reply(
                     "Please check GEMINI_API_KEY in backend environment variables. EcoTrace continues working normally."
                 ),
                 "provider": "gemini",
-                "model": settings.gemini_model,
+                "model": used_model,
                 "language": language,
                 "role_context": role,
                 "suggested_actions": [a.model_dump() for a in suggested_actions],
                 "live_data_used": False,
                 "disclaimer": "Authentication error with AI provider.",
+                "error_type": "auth_error",
             }
         if resp.status_code >= 400:
             return {
                 "reply": (
                     "EcoTrace AI Assistant is temporarily unavailable right now. "
-                    "Please use the navigation menu to continue managing your e-waste requests."
+                    "Please click Retry or use the navigation menu to continue managing your e-waste requests."
                 ),
                 "provider": "gemini",
-                "model": settings.gemini_model,
+                "model": used_model,
                 "language": language,
                 "role_context": role,
                 "suggested_actions": [a.model_dump() for a in suggested_actions],
                 "live_data_used": False,
                 "disclaimer": f"Upstream AI returned HTTP {resp.status_code}.",
+                "error_type": "upstream_error",
             }
 
         data = resp.json()
@@ -298,25 +352,42 @@ async def generate_ai_reply(
         return {
             "reply": text,
             "provider": "gemini",
-            "model": settings.gemini_model,
+            "model": used_model,
             "language": language,
             "role_context": role,
             "suggested_actions": [a.model_dump() for a in suggested_actions],
             "live_data_used": live_data_used,
             "disclaimer": "AI cannot approve pickups, verify OTPs, change statuses, or guarantee emergency response.",
+            "error_type": None,
         }
 
-    except (httpx.TimeoutException, httpx.RequestError):
+    except httpx.TimeoutException:
+        return {
+            "reply": (
+                "The Gemini service timed out before responding. "
+                "Please retry your message — all other EcoTrace features continue working normally."
+            ),
+            "provider": "gemini",
+            "model": used_model,
+            "language": language,
+            "role_context": role,
+            "suggested_actions": [a.model_dump() for a in suggested_actions],
+            "live_data_used": False,
+            "disclaimer": "Timeout contacting AI provider.",
+            "error_type": "timeout",
+        }
+    except httpx.RequestError:
         return {
             "reply": (
                 "Could not reach the Gemini service right now. "
-                "All other EcoTrace features continue to work normally."
+                "Please check connectivity or retry — all other EcoTrace features continue to work normally."
             ),
             "provider": "gemini",
-            "model": settings.gemini_model,
+            "model": used_model,
             "language": language,
             "role_context": role,
             "suggested_actions": [a.model_dump() for a in suggested_actions],
             "live_data_used": False,
             "disclaimer": "Network error contacting AI provider.",
+            "error_type": "network_error",
         }

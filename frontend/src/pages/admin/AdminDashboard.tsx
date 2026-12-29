@@ -99,7 +99,7 @@ export function AdminDashboard() {
     try {
       const [s, r, a] = await Promise.all([
         apiRequest<AdminStats>('/admin/dashboard'),
-        apiRequest<PickupRequestRecord[]>('/admin/requests'),
+        apiRequest<PickupRequestRecord[]>('/admin/requests?limit=25'),
         apiRequest<SafetyAlertRecord[]>('/admin/safety-alerts'),
       ]);
       setStats(s);
