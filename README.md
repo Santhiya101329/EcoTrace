@@ -171,7 +171,7 @@ EcoTrace follows a **layered full-stack architecture**.
         • Frontend  → Vercel
         • Backend   → Render
         • Source    → GitHub
-```
+
 
 ---
 
@@ -194,14 +194,13 @@ EcoTrace follows a **layered full-stack architecture**.
 | Backend Testing   | Pytest                  |
 | Frontend Testing  | Vitest                  |
 
----
+
 
 ## 🔄 Application Workflow
 
-```text
+text
 Registration → Pickup Request → Admin Review → Collection
      → GPS Verification → Status Update → Recycling → Monitoring
-```
 
 1. **Registration** — Users create accounts and access the platform using their credentials.
 2. **Pickup Request** — Customers submit e-waste pickup requests.
