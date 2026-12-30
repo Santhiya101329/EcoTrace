@@ -203,6 +203,8 @@ export interface NotificationItem {
   title: string;
   body: string;
   notification_type: string;
+  related_entity_type?: string | null;
+  related_entity_id?: string | null;
   delivery_status: string;
   is_read: boolean;
   created_at: string;

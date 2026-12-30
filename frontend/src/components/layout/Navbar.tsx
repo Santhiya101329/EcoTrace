@@ -84,7 +84,12 @@ export function Navbar() {
         </div>
 
         <button
-          className="md:hidden p-2 rounded-[12px] hover:bg-white/10"
+          type="button"
+          className={`md:hidden shrink-0 inline-flex items-center justify-center p-2 rounded-[12px] border transition-colors ${
+            isHome
+              ? 'text-white border-white/20 hover:bg-white/10'
+              : 'text-eco-dark border-eco-border bg-white hover:bg-eco-bg'
+          }`}
           onClick={() => setOpen((v) => !v)}
           aria-label="Toggle navigation menu"
           aria-expanded={open}
@@ -113,9 +118,23 @@ export function Navbar() {
           </Link>
           <Link to={user ? dashPath : '/login'} onClick={() => setOpen(false)} className="block pt-2">
             <Button variant={isHome ? 'lime' : 'primary'} fullWidth>
-              {user ? 'Open Dashboard' : 'Sign in with Google'}
+              {user ? (isPreviewMode ? `${user.role.toUpperCase()} Preview` : 'Open Dashboard') : 'Sign in'}
             </Button>
           </Link>
+          {user && (
+            <Button
+              variant={isHome ? 'ghost' : 'outline'}
+              fullWidth
+              className={isHome ? 'text-white border-white/20 hover:bg-white/10' : ''}
+              onClick={() => {
+                setOpen(false);
+                logout();
+              }}
+            >
+              <LogOut className="w-4 h-4" />
+              Sign out
+            </Button>
+          )}
         </div>
       )}
     </header>

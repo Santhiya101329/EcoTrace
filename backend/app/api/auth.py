@@ -2,6 +2,7 @@
 import hmac
 import logging
 from typing import Optional
+import uuid as _uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,7 @@ from app.schemas.auth import (
     UserResponse,
 )
 from app.services.admin_bootstrap import bootstrap_first_admin
+from app.utils.json_safe import as_str_id
 
 router = APIRouter(tags=["Auth & Profiles"])
 logger = logging.getLogger("ecotrace.auth")
@@ -230,6 +232,39 @@ def update_profile_me(
     return _serialize_user(current_user)
 
 
+def _serialize_notification(n: Notification) -> dict:
+    return {
+        "id": as_str_id(n.id),
+        "title": n.title,
+        "body": n.body,
+        "notification_type": n.notification_type,
+        "related_entity_type": n.related_entity_type,
+        "related_entity_id": as_str_id(n.related_entity_id),
+        "delivery_status": n.delivery_status,
+        "is_read": bool(n.is_read),
+        "created_at": n.created_at,
+    }
+
+
+def _find_owned_notification(
+    db: Session,
+    notification_id: str,
+    user_id: str,
+) -> Notification | None:
+    bind = db.get_bind()
+    lookup_id = notification_id.strip()
+    if bind is not None and bind.dialect.name == "postgresql":
+        try:
+            lookup_id = str(_uuid.UUID(lookup_id))
+        except ValueError:
+            return None
+    return (
+        db.query(Notification)
+        .filter(Notification.id == lookup_id, Notification.user_id == user_id)
+        .first()
+    )
+
+
 @router.get("/notifications")
 def list_my_notifications(
     current_user: User = Depends(get_current_user),
@@ -242,18 +277,27 @@ def list_my_notifications(
         .limit(40)
         .all()
     )
-    return [
-        {
-            "id": n.id,
-            "title": n.title,
-            "body": n.body,
-            "notification_type": n.notification_type,
-            "delivery_status": n.delivery_status,
-            "is_read": n.is_read,
-            "created_at": n.created_at,
-        }
-        for n in notes
-    ]
+    return [_serialize_notification(n) for n in notes]
+
+
+@router.post("/notifications/read-all")
+def mark_all_notifications_read(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    updated = (
+        db.query(Notification)
+        .filter(Notification.user_id == current_user.id, Notification.is_read.is_(False))
+        .update(
+            {
+                Notification.is_read: True,
+                Notification.delivery_status: "delivered",
+            },
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    return {"updated_count": int(updated or 0), "unread_count": 0}
 
 
 @router.post("/notifications/{notification_id}/read")
@@ -262,14 +306,11 @@ def mark_notification_read(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    note = (
-        db.query(Notification)
-        .filter(Notification.id == notification_id, Notification.user_id == current_user.id)
-        .first()
-    )
+    note = _find_owned_notification(db, notification_id, current_user.id)
     if not note:
         raise HTTPException(status_code=404, detail="Notification not found.")
     note.is_read = True
     note.delivery_status = "delivered"
     db.commit()
-    return {"id": note.id, "is_read": True}
+    db.refresh(note)
+    return _serialize_notification(note)

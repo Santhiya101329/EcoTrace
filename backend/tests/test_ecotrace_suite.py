@@ -1290,5 +1290,74 @@ def test_collection_proof_photo_and_auto_gps_geofence_workflow(client, db, seede
     assert replay.status_code == 409
 
 
+def test_notifications_read_unread_persistence_and_four_role_isolation(client, db, seeded_actors):
+    from app.models.entities import Notification
+    from app.services.notification_service import create_notification
+
+    hdrs = seeded_actors["headers"]
+    roles_targets = [
+        ("customer", "customer", seeded_actors["customer"].id, "status_update", "pickup_request", "p-1"),
+        ("collector", "collector1", seeded_actors["collector1"].id, "assignment", "pickup_request", "p-2"),
+        ("recycler", "recycler", seeded_actors["recycler_user"].id, "certificate", "certificate", "c-3"),
+        ("admin", "admin", seeded_actors["admin"].id, "safety_sos", "alert", "a-4"),
+    ]
+
+    created_ids = {}
+    for role, _hdr_key, uid, ntype, etype, eid in roles_targets:
+        n1 = create_notification(
+            db,
+            user_id=uid,
+            title=f"{role} alert 1",
+            body=f"Actionable update for {role}",
+            notification_type=ntype,
+            related_entity_type=etype,
+            related_entity_id=eid,
+        )
+        n2 = create_notification(
+            db,
+            user_id=uid,
+            title=f"{role} alert 2",
+            body=f"Second update for {role}",
+            notification_type="account",
+        )
+        db.flush()
+        created_ids[role] = (n1.id, n2.id)
+    db.commit()
+
+    # Cross-user isolation: customer cannot mark collector's notification as read
+    col_n1, _ = created_ids["collector"]
+    assert client.post(f"/api/notifications/{col_n1}/read", headers=hdrs["customer"]).status_code == 404
+    assert client.post("/api/notifications/not-a-valid-id/read", headers=hdrs["customer"]).status_code == 404
+
+    for role, hdr_key, _uid, _ntype, etype, eid in roles_targets:
+        h = hdrs[hdr_key]
+        n1_id, n2_id = created_ids[role]
+        initial = client.get("/api/notifications", headers=h)
+        assert initial.status_code == 200
+        items = initial.json()
+        mine_n1 = next(x for x in items if x["id"] == n1_id)
+        assert mine_n1["is_read"] is False
+        assert mine_n1["related_entity_type"] == etype
+        assert mine_n1["related_entity_id"] == eid
+
+        # Mark first notification read and confirm DB persistence across fresh GET
+        marked = client.post(f"/api/notifications/{n1_id}/read", headers=h)
+        assert marked.status_code == 200
+        assert marked.json()["is_read"] is True
+        assert marked.json()["delivery_status"] == "delivered"
+
+        refreshed = client.get("/api/notifications", headers=h).json()
+        assert next(x for x in refreshed if x["id"] == n1_id)["is_read"] is True
+        assert next(x for x in refreshed if x["id"] == n2_id)["is_read"] is False
+
+        # Mark all read clears remaining unread for that role only
+        read_all = client.post("/api/notifications/read-all", headers=h)
+        assert read_all.status_code == 200
+        assert read_all.json()["unread_count"] == 0
+        after_all = client.get("/api/notifications", headers=h).json()
+        assert all(x["is_read"] is True for x in after_all if x["id"] in (n1_id, n2_id))
+
+
+
 
 

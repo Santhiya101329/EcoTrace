@@ -1,5 +1,5 @@
-import { render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
 
@@ -25,6 +25,10 @@ import { AdminRequestsPage } from '../pages/admin/AdminOperationsPages';
 import { ActiveTripPage } from '../pages/collector/ActiveTripPage';
 import { MyItemsPage } from '../pages/customer/MyItemsPage';
 import { Pagination } from '../components/ui/Pagination';
+import { DashboardLayout } from '../layouts/DashboardLayout';
+import { Navbar } from '../components/layout/Navbar';
+import { resolveNotificationTarget } from '../components/ui/NotificationPanel';
+import type { UserRole } from '../types';
 
 describe('EcoTrace Design System & Core UI', () => {
   it('renders the hero headline and 3 numbered workflow cards on HomePage', () => {
@@ -520,6 +524,237 @@ describe('EcoTrace Design System & Core UI', () => {
     );
     expect(screen.queryByRole('button', { name: /Handover OTP|Send OTP/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/6-digit code/i)).not.toBeInTheDocument();
+
+    fetchSpy.mockRestore();
+    localStorage.clear();
+  });
+
+  it('opens mobile side menu drawer with all portal links and sign out without altering desktop sidebar', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('ecotrace_access_token', 'test-cust-jwt');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/me')) {
+        return new Response(
+          JSON.stringify({
+            id: 'cust-1',
+            email: 'cust@ecotrace.local',
+            full_name: 'Mobile Customer',
+            role: 'customer',
+            is_active: true,
+            is_approved: true,
+            preferred_language: 'en',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/notifications')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith('/ai/health')) {
+        return new Response(JSON.stringify({ status: 'configured', key_present: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/customer/dashboard']}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/login" element={<div>Login View</div>} />
+            <Route path="/customer" element={<DashboardLayout role="customer" />}>
+              <Route path="dashboard" element={<div>Customer Home</div>} />
+              <Route path="items" element={<div>Customer Items</div>} />
+            </Route>
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    const openMenuBtn = await screen.findByRole('button', { name: /Open menu/i });
+    expect(openMenuBtn).toBeInTheDocument();
+
+    await user.click(openMenuBtn);
+
+    const drawer = await screen.findByRole('dialog', { name: /customer mobile navigation/i });
+    expect(within(drawer).getByText(/customer Portal/i)).toBeInTheDocument();
+    expect(within(drawer).getByRole('link', { name: /Book pickup/i })).toBeInTheDocument();
+    expect(within(drawer).getByRole('link', { name: /My items/i })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: /Sign out/i })).toBeInTheDocument();
+
+    // Navigating via drawer item transitions route cleanly and closes mobile drawer
+    await user.click(within(drawer).getByRole('link', { name: /My items/i }));
+    expect(await screen.findByText('Customer Items')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /customer mobile navigation/i })).not.toBeInTheDocument();
+    });
+
+    fetchSpy.mockRestore();
+    localStorage.clear();
+  });
+
+  it('toggles mobile navigation options in public Navbar', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/overview']}>
+        <AuthProvider>
+          <Navbar />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    const toggleBtn = screen.getByRole('button', { name: /Toggle navigation menu/i });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getAllByText(/Track item/i).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('marks clicked notification as read in DB, updates badge immediately, persists across reload, and navigates to related page for all 4 roles', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('ecotrace_access_token', 'test-cust-jwt');
+
+    let persistedRead = false;
+    const postReadCalls: string[] = [];
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/me')) {
+        return new Response(
+          JSON.stringify({
+            id: 'cust-1',
+            email: 'cust@ecotrace.local',
+            full_name: 'Cust One',
+            role: 'customer',
+            is_active: true,
+            is_approved: true,
+            preferred_language: 'en',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/notifications') && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'notif-1',
+              title: 'Collector assigned for ET-1001',
+              body: 'A verified EcoTrace collector has been assigned.',
+              notification_type: 'status_update',
+              related_entity_type: 'pickup_request',
+              related_entity_id: 'pickup-1',
+              delivery_status: persistedRead ? 'delivered' : 'stored',
+              is_read: persistedRead,
+              created_at: new Date().toISOString(),
+            },
+            // Duplicate ID intentionally returned once to verify client dedupe prevents inflated unread count
+            {
+              id: 'notif-1',
+              title: 'Collector assigned for ET-1001',
+              body: 'A verified EcoTrace collector has been assigned.',
+              notification_type: 'status_update',
+              related_entity_type: 'pickup_request',
+              related_entity_id: 'pickup-1',
+              delivery_status: persistedRead ? 'delivered' : 'stored',
+              is_read: persistedRead,
+              created_at: new Date().toISOString(),
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/notifications/notif-1/read') && init?.method === 'POST') {
+        persistedRead = true;
+        postReadCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            id: 'notif-1',
+            title: 'Collector assigned for ET-1001',
+            body: 'A verified EcoTrace collector has been assigned.',
+            notification_type: 'status_update',
+            related_entity_type: 'pickup_request',
+            related_entity_id: 'pickup-1',
+            delivery_status: 'delivered',
+            is_read: true,
+            created_at: new Date().toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/ai/health')) {
+        return new Response(JSON.stringify({ status: 'configured', key_present: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/customer/dashboard']}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/customer" element={<DashboardLayout role="customer" />}>
+              <Route path="dashboard" element={<div>Customer Home</div>} />
+              <Route path="items" element={<div>My Items Target Page</div>} />
+            </Route>
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    const badge = await screen.findByTestId('notification-badge');
+    expect(badge).toHaveTextContent('1');
+
+    await user.click(screen.getByRole('button', { name: /Toggle notifications/i }));
+    const openNotifBtn = await screen.findByRole('button', { name: /Open notification: Collector assigned for ET-1001/i });
+    await user.click(openNotifBtn);
+
+    // 1. Persisted in backend, badge cleared immediately, navigates to related page & shows Read details
+    await waitFor(() => {
+      expect(postReadCalls.length).toBe(1);
+    });
+    expect(screen.queryByTestId('notification-badge')).not.toBeInTheDocument();
+    expect(await screen.findByText('My Items Target Page')).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: /Opened notification/i })).toBeInTheDocument();
+
+    // 2. Simulates full refresh / re-login: unread badge stays cleared from DB
+    unmount();
+    render(
+      <MemoryRouter initialEntries={['/customer/dashboard']}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/customer" element={<DashboardLayout role="customer" />}>
+              <Route path="dashboard" element={<div>Customer Home</div>} />
+            </Route>
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    await screen.findByText('Customer Home');
+    await user.click(screen.getByRole('button', { name: /Toggle notifications/i }));
+    expect(await screen.findByTestId('panel-unread-count')).toHaveTextContent('0 unread');
+    expect(screen.queryByTestId('notification-badge')).not.toBeInTheDocument();
+
+    // 3. Verify click target mapping across all 4 roles
+    const cases: Array<[UserRole, string, string | null, string]> = [
+      ['customer', 'status_update', 'pickup_request', '/customer/items'],
+      ['collector', 'assignment', 'pickup_request', '/collector/assignments'],
+      ['recycler', 'certificate', 'certificate', '/recycler/certificates'],
+      ['admin', 'safety_sos', 'alert', '/admin/safety-alerts'],
+    ];
+    for (const [r, notification_type, related_entity_type, expectedPath] of cases) {
+      const target = resolveNotificationTarget(r, {
+        id: 'n',
+        title: 't',
+        body: 'b',
+        notification_type,
+        related_entity_type,
+        delivery_status: 'stored',
+        is_read: false,
+        created_at: new Date().toISOString(),
+      });
+      expect(target.path).toBe(expectedPath);
+    }
 
     fetchSpy.mockRestore();
     localStorage.clear();
