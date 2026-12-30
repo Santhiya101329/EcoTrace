@@ -107,9 +107,23 @@ EcoTrace uses a layered full-stack architecture.
 Explore the four role-based dashboards available in **EcoTrace**. Each dashboard provides dedicated features and functionality based on the user's role.
 
 
-customer dashboard:
+
+
+
+Login page:
+
+
+<img width="1613" height="972" alt="image" src="https://github.com/user-attachments/assets/ff4a2092-c870-47c9-a37d-efeb3cb7e04b" />
+
+
+
+
+
+Customer dashboard:
 
 <img width="1621" height="950" alt="image" src="https://github.com/user-attachments/assets/838f7f52-3090-418d-9e50-bc3d1ed20010" />
+
+
 
 
 
@@ -123,9 +137,15 @@ Admin dashboard:
 
 
 
+
+
+
 Collector dashboard:
 
 <img width="1617" height="952" alt="image" src="https://github.com/user-attachments/assets/3fb7b589-6994-4654-a782-2fa89955004b" />
+
+
+
 
 
 
