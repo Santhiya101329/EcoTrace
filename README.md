@@ -1,5 +1,3 @@
- <div align="center">
-
 # 🌿 EcoTrace
 
 ### Smart E-Waste Collection & Recycling Platform
@@ -7,28 +5,6 @@
 **Making E-Waste Collection Smarter, Safer and More Traceable.**
 
 A full-stack platform connecting Customers, Collectors, Recyclers and Administrators through a centralized e-waste management ecosystem.
-
-<br/>
-
-[![Live Website](https://img.shields.io/badge/🌐_Live_Website-Visit-2ea44f?style=for-the-badge)](https://eco-trace-alpha.vercel.app)
-[![GitHub](https://img.shields.io/badge/GitHub-Repository-181717?style=for-the-badge&logo=github)](https://github.com/Santhiya101329/EcoTrace)
-[![API Docs](https://img.shields.io/badge/API-Documentation-009688?style=for-the-badge&logo=fastapi)](https://ecotrace-api-0ldm.onrender.com/docs)
-
-<br/>
-
-![React](https://img.shields.io/badge/React-20232A?style=flat-square&logo=react&logoColor=61DAFB)
-![TypeScript](https://img.shields.io/badge/TypeScript-007ACC?style=flat-square&logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-646CFF?style=flat-square&logo=vite&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
-![Supabase](https://img.shields.io/badge/Supabase-3ECF8E?style=flat-square&logo=supabase&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-316192?style=flat-square&logo=postgresql&logoColor=white)
-![Vercel](https://img.shields.io/badge/Vercel-000000?style=flat-square&logo=vercel&logoColor=white)
-![Render](https://img.shields.io/badge/Render-46E3B7?style=flat-square&logo=render&logoColor=white)
-
-</div>
-
----
 
 ## 📌 Overview
 
@@ -123,53 +99,8 @@ It enables customers to request pickups, administrators to coordinate operations
 
 EcoTrace uses a layered full-stack architecture.
 
-```text
-                    ECO TRACE PLATFORM
-                            |
-          +-----------------+-----------------+
-          |                 |                 |
-       Customer          Collector          Recycler
-          |                 |                 |
-          +-----------------+-----------------+
-                            |
-                           Admin
-                            |
-                            v
-                    REACT FRONTEND
-                 React + TypeScript + Vite
-                            |
-                         REST API
-                            |
-                            v
-                    FASTAPI BACKEND
-                   Python + SQLAlchemy
-                            |
-                +-----------+-----------+
-                |                       |
-                v                       v
-          SUPABASE DATABASE      SUPABASE STORAGE
-             PostgreSQL             Private Files
+<img width="1536" height="1024" alt="EcoTrace System Architecture Infographic" src="https://github.com/user-attachments/assets/d450fe76-2f74-4c80-93cc-87e591a4c30f" />
 
-                 External Integrations
-                 • Google Gemini AI
-                 • GPS Location Services
-                 • QR Traceability
-
-                    Deployment
-                 • Vercel - Frontend
-                 • Render - Backend
-                 • GitHub - Source Code
-```
-
-### Architecture Diagram
-
-Add the architecture image to your repository at:
-
-`docs/EcoTrace_System_Architecture.png`
-
-Then display it here:
-
-![EcoTrace Architecture](docs/EcoTrace_System_Architecture.png)
 
 ## 🛠️ Technology Stack
 
@@ -191,8 +122,7 @@ Then display it here:
 | Frontend Testing | Vitest |
 
 ## 🔄 Application Workflow
-
-```text
+text
 User Registration
        ↓
 Customer Pickup Request
@@ -210,7 +140,6 @@ Collection Status Update
 Recycler Documentation
        ↓
 Administrative Monitoring
-```
 
 ## 🧪 Testing & Quality Assurance
 
@@ -245,41 +174,41 @@ Latest reported automated test results:
 
 ### 1. Clone Repository
 
-```bash
+bash
 git clone https://github.com/Santhiya101329/EcoTrace.git
 cd EcoTrace
-```
+
 
 ### 2. Frontend Setup
 
-```bash
+bash
 npm install
-```
 
-Create a frontend `.env` file:
 
-```env
+Create a frontend .env file:
+
+env
 VITE_API_BASE_URL=http://localhost:8000
-```
+
 
 Start the frontend:
 
-```bash
+bash
 npm run dev
-```
+
 
 ### 3. Backend Setup
 
-```bash
+bash
 cd backend
 python -m venv venv
-```
+
 
 Install dependencies:
 
-```bash
+bash
 pip install -r requirements.txt
-```
+
 
 Configure the required backend environment variables in `backend/.env`, following the project's configuration.
 
@@ -287,11 +216,11 @@ Start the backend using the configured FastAPI application entry point.
 
 API documentation:
 
-```text
+text
 http://localhost:8000/docs
-```
 
-> ⚠️ Never commit `.env` files, passwords, API keys, service-role keys or database credentials to GitHub.
+
+> ⚠️ Never commit .env files, passwords, API keys, service-role keys or database credentials to GitHub.
 
 ## 🌱 Future Enhancements
 
