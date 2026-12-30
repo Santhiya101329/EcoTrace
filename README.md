@@ -11,6 +11,8 @@ A full-stack web application that connects **Customers**, **Collectors**, **Recy
 <br/>
 
 [![Live Website](https://img.shields.io/badge/🌐_Live_Website-Visit-2ea44f?style=for-the-badge)](https://eco-trace-alpha.vercel.app)
+[![GitHub Repo](https://img.shields.io/badge/📂_GitHub-Repository-181717?style=for-the-badge&logo=github)](https://github.com/Santhiya101329/EcoTrace)
+[![API Docs](https://img.shields.io/badge/📘_API_Docs-Swagger-009688?style=for-the-badge&logo=fastapi)](https://ecotrace-api-0ldm.onrender.com/docs)
 
 <br/>
 
@@ -169,3 +171,194 @@ EcoTrace follows a **layered full-stack architecture**.
         • Frontend  → Vercel
         • Backend   → Render
         • Source    → GitHub
+```
+
+---
+
+## 🛠️ Technology Stack
+
+| Layer             | Technologies            |
+| ----------------- | ----------------------- |
+| Frontend          | React, TypeScript, Vite |
+| Styling           | CSS, Responsive UI      |
+| Backend           | Python, FastAPI         |
+| ORM               | SQLAlchemy              |
+| Database          | Supabase PostgreSQL     |
+| File Storage      | Supabase Storage        |
+| Authentication    | JWT                     |
+| AI Integration    | Google Gemini API       |
+| API Communication | REST APIs               |
+| Frontend Hosting  | Vercel                  |
+| Backend Hosting   | Render                  |
+| Version Control   | Git, GitHub             |
+| Backend Testing   | Pytest                  |
+| Frontend Testing  | Vitest                  |
+
+---
+
+## 🔄 Application Workflow
+
+```text
+Registration → Pickup Request → Admin Review → Collection
+     → GPS Verification → Status Update → Recycling → Monitoring
+```
+
+1. **Registration** — Users create accounts and access the platform using their credentials.
+2. **Pickup Request** — Customers submit e-waste pickup requests.
+3. **Admin Review** — Administrators review incoming requests and assign available collectors.
+4. **Collection** — Collectors access assigned requests and visit the registered pickup location.
+5. **Verification** — GPS location and geofence validation support pickup verification.
+6. **Status Update** — Collectors update the collection status and submit photo evidence.
+7. **Recycling** — Recyclers manage collected e-waste and upload relevant documentation.
+8. **Monitoring** — Administrators monitor the platform through the centralized dashboard.
+
+---
+
+## 🧪 Testing & Quality Assurance
+
+The project includes automated backend and frontend testing.
+
+| Test Category         |        Result |
+| --------------------- | ------------: |
+| Backend Pytest        | 18/18 Passed  |
+| Frontend Vitest       | 25/25 Passed  |
+| TypeScript Check      |        Passed |
+| Vite Production Build |        Passed |
+| Python Compile Check  |        Passed |
+
+> *Results from the latest reported test run.*
+
+---
+
+## 🚀 Live Deployment
+
+| Component | Platform        | URL                                                                                          |
+| --------- | --------------- | -------------------------------------------------------------------------------------------- |
+| Frontend  | Vercel          | [eco-trace-alpha.vercel.app](https://eco-trace-alpha.vercel.app)                             |
+| Backend   | Render          | [ecotrace-api-0ldm.onrender.com](https://ecotrace-api-0ldm.onrender.com)                     |
+| API Docs  | FastAPI Swagger | [ecotrace-api-0ldm.onrender.com/docs](https://ecotrace-api-0ldm.onrender.com/docs)           |
+| Database  | Supabase        | PostgreSQL                                                                                   |
+
+---
+
+## ⚙️ Local Installation & Setup
+
+### Prerequisites
+
+- Node.js and npm
+- Python 3.12+
+- Git
+- Supabase project credentials
+- Google Gemini API key (for AI functionality)
+
+### 1️⃣ Clone the Repository
+
+```bash
+git clone https://github.com/Santhiya101329/EcoTrace.git
+cd EcoTrace
+```
+
+### 2️⃣ Frontend Setup
+
+```bash
+npm install
+```
+
+Create a frontend `.env` file:
+
+```env
+VITE_API_BASE_URL=http://localhost:8000
+```
+
+Start the frontend development server:
+
+```bash
+npm run dev
+```
+
+### 3️⃣ Backend Setup
+
+Navigate to the backend directory:
+
+```bash
+cd backend
+```
+
+Create and activate a virtual environment:
+
+```bash
+python -m venv venv
+```
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+Configure the backend environment variables in `backend/.env` using the variable names and configuration documented in the project.
+
+Required configuration includes the **database connection**, **JWT authentication settings**, **Supabase credentials** and **Gemini API key**.
+
+Start the FastAPI server using the project's configured application entry point.
+
+API documentation will be available at:
+
+```text
+http://localhost:8000/docs
+```
+
+> ⚠️ **Important:** Never commit `.env` files, passwords, API keys, service-role keys or database credentials to GitHub.
+
+---
+
+## 📂 Project Highlights
+
+- ✅ Full-stack application with separate role-based dashboards
+- ✅ REST API integration between frontend and backend
+- ✅ GPS-assisted collection verification
+- ✅ Centralized pickup assignment and tracking
+- ✅ Secure authentication and protected API endpoints
+- ✅ Digital evidence and recycling documentation
+- ✅ AI-powered assistance
+- ✅ Responsive frontend experience
+- ✅ Automated backend and frontend tests
+- ✅ Cloud deployment using Vercel, Render and Supabase
+
+---
+
+## 🌱 Future Enhancements
+
+- 📊 Advanced e-waste analytics and reporting
+- 🗺️ Enhanced collection route optimization
+- ♻️ Expanded recycling impact analytics
+- 🔔 Improved notification delivery and monitoring
+- 🌍 Additional sustainability insights
+
+---
+
+## 🎯 Project Objective
+
+The main objective of EcoTrace is to create a **structured, transparent and technology-driven ecosystem** for electronic waste collection and recycling.
+
+The platform brings customers, collectors, recyclers and administrators together while using modern web technologies to improve **coordination, verification and traceability**.
+
+---
+
+## 👩‍💻 Developer
+
+**Individual Full-Stack Development Project**
+
+Designed and developed using modern frontend, backend, database and cloud technologies.
+
+[![GitHub](https://img.shields.io/badge/GitHub-Santhiya101329-181717?style=flat-square&logo=github)](https://github.com/Santhiya101329)
+
+---
+
+<div align="center">
+
+### 🌿 EcoTrace — Track Waste. Transform Tomorrow.
+
+*Built with technology for a cleaner and more sustainable future.*
+
+</div>
