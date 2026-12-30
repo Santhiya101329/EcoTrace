@@ -159,25 +159,7 @@ Recycler dashboard:
 | Backend Testing | Pytest |
 | Frontend Testing | Vitest |
 
-## 🔄 Application Workflow
-text
-User Registration
-       ↓
-Customer Pickup Request
-       ↓
-Administrator Review
-       ↓
-Collector Assignment
-       ↓
-E-Waste Collection
-       ↓
-GPS Location Verification
-       ↓
-Collection Status Update
-       ↓
-Recycler Documentation
-       ↓
-Administrative Monitoring
+#
 
 ## 🧪 Testing & Quality Assurance
 
@@ -282,10 +264,8 @@ Developed using modern frontend, backend, database and cloud technologies.
 
 ---
 
-<div align="center">
 
 ### 🌿 EcoTrace — Track Waste. Transform Tomorrow.
 
 **Building a smarter path towards sustainable e-waste management.**
 
-</div>
