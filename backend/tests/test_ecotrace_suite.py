@@ -139,29 +139,20 @@ def test_full_end_to_end_handover_passport_and_certificate(client, db, seeded_ac
 
     far = client.post(
         f"/api/assignments/{asg_id}/collect-proof",
-        data={"latitude": "13.2000", "longitude": "80.2518", "accuracy_meters": "15"},
+        data={"latitude": "13.2000", "longitude": "80.2518", "accuracy_meters": "50"},
         files={"file": ("proof.png", valid_png, "image/png")},
         headers=hdr_col1,
     )
     assert far.status_code == 400
     assert "outside geofence" in far.json()["detail"].lower()
 
-    # Low accuracy GPS rejected (400)
-    low_acc = client.post(
-        f"/api/assignments/{asg_id}/collect-proof",
-        data={"latitude": "13.0419", "longitude": "80.2519", "accuracy_meters": "250"},
-        files={"file": ("proof.png", valid_png, "image/png")},
-        headers=hdr_col1,
-    )
-    assert low_acc.status_code == 400
-
     # Complete endpoint without photo+GPS proof MUST fail (400)
     assert client.post(f"/api/assignments/{asg_id}/complete", json={"collector_confirmed": True, "customer_confirmed": True}, headers=hdr_col1).status_code == 400
 
-    # 4. Inside geofence + valid in-app photo proof completes collection cleanly
+    # 4. Inside geofence + 50m GPS accuracy + valid in-app photo proof completes collection cleanly
     done = client.post(
         f"/api/assignments/{asg_id}/collect-proof",
-        data={"latitude": "13.0419", "longitude": "80.2519", "accuracy_meters": "12", "actual_measured_weight_kg": "2.4"},
+        data={"latitude": "13.0419", "longitude": "80.2519", "accuracy_meters": "50", "actual_measured_weight_kg": "2.4"},
         files={"file": ("proof.png", valid_png, "image/png")},
         headers=hdr_col1,
     )
@@ -170,6 +161,7 @@ def test_full_end_to_end_handover_passport_and_certificate(client, db, seeded_ac
     assert done_json["status"] == "collected"
     assert done_json["message"] == "E-waste collection completed successfully"
     assert done_json["gps_verified"] is True
+    assert done_json["accuracy_meters"] == 50.0
     assert done_json["evidence_photo_url"].startswith("/uploads/evidence/")
 
     # 9. Public QR passport never leaks private address/email
@@ -1247,10 +1239,10 @@ def test_collection_proof_photo_and_auto_gps_geofence_workflow(client, db, seede
     assert spoof.status_code == 400
     assert db.query(PickupRequest).filter(PickupRequest.id == pickup_id).first().status == "assigned"
 
-    # 5. Valid in-app photo + valid automatic GPS within geofence -> collection completes
+    # 5. Valid in-app photo + automatic GPS within geofence with 323m accuracy -> succeeds & stores 323m as evidence
     ok = client.post(
         f"/api/assignments/{asg_id}/collect-proof",
-        data={"latitude": "13.0420", "longitude": "80.2519", "accuracy_meters": "14", "actual_measured_weight_kg": "5.2"},
+        data={"latitude": "13.0420", "longitude": "80.2519", "accuracy_meters": "323", "actual_measured_weight_kg": "5.2"},
         files={"file": ("collection_proof.png", valid_png, "image/png")},
         headers=hdr_col1,
     )
@@ -1259,13 +1251,16 @@ def test_collection_proof_photo_and_auto_gps_geofence_workflow(client, db, seede
     assert body["status"] == "collected"
     assert body["message"] == "E-waste collection completed successfully"
     assert body["gps_verified"] is True
+    assert body["accuracy_meters"] == 323.0
 
     # 6. Evidence, GPS location, audit log, Customer & Admin views all updated cleanly
     handover = db.query(Handover).filter(Handover.pickup_request_id == pickup_id).first()
     assert handover is not None
     assert handover.gps_verified is True
+    assert handover.verified_accuracy_meters == 323.0
     assert handover.evidence_photo_url.startswith("/uploads/evidence/")
-    assert db.query(TripLocation).filter(TripLocation.assignment_id == asg_id, TripLocation.within_geofence.is_(True)).count() == 1
+    trip_loc = db.query(TripLocation).filter(TripLocation.assignment_id == asg_id, TripLocation.within_geofence.is_(True)).first()
+    assert trip_loc is not None and trip_loc.accuracy_meters == 323.0
     assert db.query(AuditLog).filter(AuditLog.action == "collection_proof_completed", AuditLog.entity_id == pickup_id).count() == 1
     assert db.query(Notification).filter(Notification.user_id == seeded_actors["customer"].id, Notification.related_entity_id == pickup_id).count() >= 1
 

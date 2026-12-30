@@ -400,7 +400,7 @@ describe('EcoTrace Design System & Core UI', () => {
         coords: {
           latitude: 13.0419,
           longitude: 80.2519,
-          accuracy: 12,
+          accuracy: 323,
           altitude: null,
           altitudeAccuracy: null,
           heading: null,
@@ -503,6 +503,7 @@ describe('EcoTrace Design System & Core UI', () => {
     await user.upload(fileInput, file);
 
     expect(getCurrentPositionMock).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/Accuracy ±323m/i)).toBeInTheDocument();
     expect(await screen.findByText(/Within 150m geofence/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Complete Collection with Photo & GPS/i }));

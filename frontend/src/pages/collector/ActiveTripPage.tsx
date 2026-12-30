@@ -187,7 +187,7 @@ export function ActiveTripPage() {
   }
 
   const withinGeofencePreview =
-    capturedGps !== null && capturedGps.distanceMeters <= 150 && capturedGps.accuracy <= 100;
+    capturedGps !== null && capturedGps.distanceMeters <= 150;
 
   return (
     <div className="max-w-3xl space-y-6">
@@ -307,7 +307,7 @@ export function ActiveTripPage() {
             {capturedGps.accuracy.toFixed(0)}m{' '}
             {withinGeofencePreview
               ? '(Within 150m geofence)'
-              : '(Outside 150m geofence or low accuracy — server validation will enforce limits)'}
+              : '(Outside 150m geofence — server validation will enforce distance limits)'}
           </div>
         )}
 

@@ -318,19 +318,11 @@ def _validate_geofence(
         and math.isfinite(accuracy_meters)
         and -90.0 <= collector_lat <= 90.0
         and -180.0 <= collector_lng <= 180.0
-        and 0.0 <= accuracy_meters <= 5000.0
+        and accuracy_meters >= 0.0
     ):
         raise HTTPException(status_code=400, detail="Invalid GPS coordinates or accuracy reading.")
 
     dist_m = haversine_meters(collector_lat, collector_lng, pickup_lat, pickup_lng)
-    if accuracy_meters > settings.max_gps_accuracy_meters:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"GPS accuracy ({accuracy_meters:.0f}m) is too low. "
-                f"Maximum allowed is {settings.max_gps_accuracy_meters:.0f}m."
-            ),
-        )
     if dist_m > settings.geofence_radius_meters:
         raise HTTPException(
             status_code=400,
