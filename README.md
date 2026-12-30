@@ -1,11 +1,10 @@
-<div align="center">
+
 
 # 🌿 EcoTrace
 
 ### Smart E-Waste Collection & Recycling Platform
 
 **Making E-Waste Collection Smarter, Safer and More Traceable.**
-
 A full-stack web application that connects **Customers**, **Collectors**, **Recyclers** and **Administrators** through a centralized e-waste collection and management system.
 
 <br/>
