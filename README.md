@@ -102,6 +102,30 @@ EcoTrace uses a layered full-stack architecture.
 <img width="1536" height="1024" alt="EcoTrace System Architecture Infographic" src="https://github.com/user-attachments/assets/d450fe76-2f74-4c80-93cc-87e591a4c30f" />
 
 
+## 🖥️ Dashboard Previews
+
+Explore the four role-based dashboards available in **EcoTrace**. Each dashboard provides dedicated features and functionality based on the user's role.
+customer dashboard:
+
+<img width="1621" height="950" alt="image" src="https://github.com/user-attachments/assets/838f7f52-3090-418d-9e50-bc3d1ed20010" />
+
+Admin dashboard:
+
+<img width="1607" height="962" alt="image" src="https://github.com/user-attachments/assets/7c0c4b82-c2c8-4c6f-882b-d44eed319fdd" />
+
+Collector dashboard:
+
+<img width="1617" height="952" alt="image" src="https://github.com/user-attachments/assets/3fb7b589-6994-4654-a782-2fa89955004b" />
+
+Recycler dashboard:
+
+<img width="1612" height="947" alt="image" src="https://github.com/user-attachments/assets/ca6468ef-7d43-4c1f-ad93-edd5e7f139ea" />
+
+
+
+
+
+
 ## 🛠️ Technology Stack
 
 | Layer | Technologies |
